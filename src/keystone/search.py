@@ -19,6 +19,7 @@ from .control import DeviceStateStore
 from .embedder import Embedder
 from .languages import select_language, translate_dictionary
 from .ram_tags import RamTagVocabulary
+from .search_translation import OllamaTranslator
 from .semantic_search import SemanticTagIndex
 from .temporal import parse_time_window
 from .tls import PinnedTCPConnector, load_or_pin_fingerprint
@@ -47,6 +48,10 @@ class SearchService:
     ) -> None:
         self.config = config
         self.search_config = getattr(config, "search", None) or SearchConfig()
+        self._translator: OllamaTranslator | None = None
+        if self.search_config.uses_ollama:
+            base_url, model = config.search_ollama_settings()
+            self._translator = OllamaTranslator(base_url, model, self.search_config.translation)
         self.store = store
         self.embedder = embedder
         self.vocab = vocab
@@ -131,6 +136,8 @@ class SearchService:
                 await sess.close()
         self._session = None
         self._media_session = None
+        if self._translator is not None:
+            await self._translator.close()
         self.connected = False
 
     async def _run_loop(self) -> None:
@@ -219,8 +226,15 @@ class SearchService:
         )
         visual = time_filters.pop("visualQuery")
         translation = self.search_config.translation
-        if language is not None and visual and translation.enabled and translation.backend == "dictionary":
-            visual = translate_dictionary(visual, language, nicknames)
+        if language is not None and visual and translation.enabled:
+            if self._translator is not None:
+                translated = await self._translator.translate(visual, language, nicknames)
+                if translated is not None:
+                    visual = translated
+                elif not translation.fallback_to_original:
+                    raise RuntimeError("Find Anything query translation unavailable")
+            elif translation.backend == "dictionary":
+                visual = translate_dictionary(visual, language, nicknames)
 
         # Resolve configured household vehicle nicknames before semantic tag extraction so a
         # nickname like "Blueberry" maps to vehicle tags instead of fruit tags.

@@ -4,7 +4,7 @@
 
 **[Website](https://keystone.armstr.ng)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#quick-start-docker-compose) · [FAQ](https://keystone.armstr.ng/#faq)
 
-UniFi Protect's best AI features — searching footage in plain English, detailed event descriptions, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras) hardware. **Keystone** is software that takes their place: run it on a computer you already have, and open, local models do the same jobs on your own network.
+UniFi Protect's best AI features — natural-language footage search, detailed event descriptions, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras) hardware. **Keystone** is software that takes their place: run it on a computer you already have, and open, local models do the same jobs on your own network.
 
 Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and optionally a virtual AI Port, just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
 
@@ -14,8 +14,8 @@ Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and opti
 
 ## What you get
 
-- **Search your footage in plain English (Find Anything)**
-  Type *"red Tesla today"* or *"person with a backpack last hour"* — or upload a reference photo — right inside Protect's native search bar. Keystone indexes detected people, vehicles, and animals locally so you find clips in seconds instead of scrubbing timelines.
+- **Search your footage in English or Dutch (Find Anything)**
+  Type *"red Tesla today"* or *"person with a backpack last hour"* in Protect's search bar, or upload a reference photo. For terms like *"witte Tesla vorige week"*, [enable Dutch search](#dutch-find-anything-search).
 
 - **Event descriptions that tell you what actually happened**
   Turn vague *"Vehicle detected"* notifications into concrete summaries like *"White sedan driving past on the right side of the driveway"* or *"UPS delivery driver carrying a cardboard box to the front porch."* Keystone looks across 3 moments of each clip so a car driving past isn't mislabeled as parked, supports optional per-camera layout hints (so it knows which way is entering vs. exiting), shares short-term CLIP-verified context across cameras as subjects move around your property, and supports one-click on-demand summaries on any event.
@@ -244,6 +244,61 @@ What each toggle does:
 
 ¹ onnxruntime 1.32 `CPUExecutionProvider`, 4 threads, measured per-process RSS. ² Estimates for the whole Keystone process, scaled from the measured CLIP savings; actual usage depends on camera count and detector.
 
+
+### Dutch Find Anything search
+
+English is the default. To enable offline Dutch search, add this to `config.yaml` and restart Keystone.
+
+```yaml
+search:
+  language: nl
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+Keystone parses time expressions in the controller's timezone and translates the visual terms before they reach CLIP. The existing CLIP model, Protect RAM tags, and search response are reused. Existing events are searchable with their current embeddings.
+
+| Example | What Keystone searches for |
+| --- | --- |
+| `rode auto`, `witte bestelbus` | Red car, white van |
+| `persoon met blauwe jas`, `man met rugzak` | Person wearing a blue jacket, man with a backpack |
+| `bezorger met pakket` | Delivery person with a package |
+| `zwarte kat gisteren` | Black cat, during yesterday in the controller's timezone |
+| `witte Tesla vorige week` | White Tesla, Monday through Sunday of the previous calendar week |
+| `hond afgelopen nacht` | Dog, from 18:00 yesterday through 06:00 today, up to the current time |
+| `fietser afgelopen twee uur` | Cyclist, during the previous two elapsed hours |
+| `rode auto gisteren tussen 14 en 16 uur` | Red car, yesterday between 14:00 and 16:00 |
+| `bestelbus op 03-12-2026`, `bestelbus gisteren om 15:30` | Van on 3 December 2026 or within five minutes of 15:30 yesterday |
+
+Other supported expressions include `vandaag`, `eergisteren`, `vanochtend`, `vanmiddag`, `vanavond`, `gisteravond`, `deze week`, `afgelopen weekend`, `drie dagen geleden`, `van maandag tot en met woensdag`, and `in november`. Dutch dates are day first and accept `-` or `/` as separators. For `vannacht`, Keystone uses the most recent overnight period (18:00–06:00) and ends it at the current time if that night is still in progress. At a daylight-saving transition, repeated local times use the first occurrence for the start and the last occurrence for the end of a window. A clock time skipped by the transition resolves to the first valid instant after the gap.
+
+#### Translation and language selection
+
+- `dictionary` covers common camera objects, colours, clothing, actions, and inflections. It leaves unsupported words in the query and runs locally without additional models. Use quotes around an ambiguous name or identifier to preserve its spelling and keep it out of time parsing.
+- `none` or `translation.enabled: false` keeps the original visual text while still parsing Dutch times when Dutch is selected.
+- `ollama` uses an installed text-generation model that can translate Dutch into English and produce structured JSON through Ollama's native chat API. It sends the visual text only. If Ollama also provides event descriptions, blank Ollama fields reuse `vision.base_url` and `vision.model`. Set `search.translation.ollama.model` to an installed small multilingual model to select a separate translator. With another vision provider, set the translation model explicitly. A blank endpoint in that case uses `http://127.0.0.1:11434`. See [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs).
+- `language: auto` looks for Dutch vocabulary and time expressions, including in mixed queries. Short queries such as `auto` are ambiguous, so they use `auto_default_language` (English by default). For consistently Dutch searches, use `language: nl`.
+
+The environment variables below override the corresponding YAML settings.
+
+| YAML setting | Environment variable | Default |
+| --- | --- | --- |
+| `search.language` | `KEYSTONE_SEARCH_LANGUAGE` | `en` |
+| `search.auto_default_language` | `KEYSTONE_SEARCH_AUTO_DEFAULT_LANGUAGE` | `en` |
+| `search.translation.enabled` | `KEYSTONE_SEARCH_TRANSLATION_ENABLED` | `false` |
+| `search.translation.backend` | `KEYSTONE_SEARCH_TRANSLATION_BACKEND` | `dictionary` |
+| `search.translation.fallback_to_original` | `KEYSTONE_SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL` | `true` |
+| `search.translation.timeout_seconds` | `KEYSTONE_SEARCH_TRANSLATION_TIMEOUT_SECONDS` | `5` |
+| `search.translation.cache_size` | `KEYSTONE_SEARCH_TRANSLATION_CACHE_SIZE` | `256` |
+| `search.translation.ollama.base_url` | `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_BASE_URL` | empty |
+| `search.translation.ollama.model` | `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_MODEL` | empty |
+
+#### Troubleshooting Dutch search
+
+- For Dutch terms that stay untranslated, check that translation is enabled and that `language: nl` selects the expected parser. Try a simple query such as `rode auto` first. The dictionary covers common camera vocabulary and can leave unfamiliar words or constructions in Dutch.
+- If the time window looks wrong, check the Protect controller timezone and try a single explicit expression such as `gisteren tussen 14 en 16 uur`. Keystone selects one time window per search.
+- If Ollama times out or returns an invalid response, the default fallback searches the original visual text with the parsed time window. Check that the selected model is installed and that Keystone can reach the endpoint. A cold model may take longer than the default five seconds. Disabling `fallback_to_original` returns the standard Protect search error on translation failure. Successful translations are cached in memory. Set `cache_size: 0` to disable the cache or adjust the timeout up to 60 seconds.
 
 ### Retroactive processing (backfilling Find Anything)
 

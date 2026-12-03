@@ -143,7 +143,13 @@ search:
   auto_default_language: en   # en | nl, used when auto has no clear match
   translation:
     enabled: false
-    backend: dictionary       # none | dictionary
+    backend: dictionary       # none | dictionary | ollama
+    fallback_to_original: true # Use the original visual text if Ollama fails
+    timeout_seconds: 5
+    cache_size: 256            # 0 disables the Ollama translation cache
+    ollama:
+      base_url: ""             # Reuse vision.base_url for Ollama vision, otherwise http://127.0.0.1:11434
+      model: ""                # Reuse vision.model for Ollama vision, or specify an installed model
 
 # Optional local face recognition (SCRFD + 512-dim ArcFace). Disabled by default.
 # Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
