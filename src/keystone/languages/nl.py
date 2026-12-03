@@ -89,6 +89,11 @@ _GROUPS = {
     "near": "bij",
     "not": "niet",
     "no": "geen",
+    "nothing": "niets",
+    "nobody": "niemand",
+    "never": "nooit",
+    "nowhere": "nergens",
+    "the": "het",
     "and": "en",
     "a": "een",
 }
@@ -126,7 +131,7 @@ _VISUAL_PATTERN = re.compile(
     + r")(?![\w'’\-])",
     re.IGNORECASE,
 )
-_SHARED_WORDS = frozenset({"auto", "en", "kind", "man", "met", "wit"})
+_SHARED_WORDS = frozenset({"auto", "en", "kind", "man", "met", "rode", "wit"})
 _COMMAND = re.compile(
     r"^(?:toon(?: mij)?|laat(?: me| mij)? zien|zoek(?: naar)?|vind)"
     r"(?: (?:alle|de|een))?(?: (?:gebeurtenissen|beelden) (?:van|met))?(?:\s+|$)",
@@ -150,6 +155,7 @@ _COLORS = "|".join(
     )
     for form in _GROUPS[color].split()
 )
+_COLOR_WORDS = frozenset(_COLORS.split("|"))
 _CLOTHING = r"(?:jas|regenjas|capuchontrui|hoed)"
 _WEARING = re.compile(
     rf"\b(?:met|draagt|dragen)\s+(?:een\s+)?(?=(?:(?:{_COLORS})\s+)?{_CLOTHING}\b)", re.IGNORECASE
@@ -364,26 +370,75 @@ def _phrase(match: re.Match[str]) -> str:
 
 
 _ENGLISH_CONTEXT = {
-    "rode": re.compile(r"\s+(?:a|an|the|home|away|on|his|her|their)\b", re.IGNORECASE),
-    "kind": re.compile(r"\s+(?:of|person|man|woman|child)\b", re.IGNORECASE),
+    "rode": re.compile(
+        r"\s+(?:a|an|the|home|away|on|his|her|their|past|along|across|through|"
+        r"into|to|around|out|up|down|off|over|by|back)\b",
+        re.IGNORECASE,
+    ),
+    "auto": re.compile(r"\s+(?:parts|insurance|shop|repair|body)\b", re.IGNORECASE),
+    "kind": re.compile(r"\s+(?:of|person|man|woman|child|and|to|enough)\b", re.IGNORECASE),
+    "met": re.compile(r"\s+(?:his|her|their|my|our|your)\b", re.IGNORECASE),
     "en": re.compile(r"\s+route\b", re.IGNORECASE),
 }
+_NEXT_VISUAL_WORD = re.compile(r"\s+(\w+)")
+_ENGLISH_SUBJECT = re.compile(r"\b(?:who|she|he|they|we|you|i)\s+$", re.IGNORECASE)
+_ENGLISH_CAMERA_NOUNS = frozenset(
+    {"car", "truck", "van", "bike", "bicycle", "motorcycle", "dog", "cat"}
+)
+_DUTCH_NEGATION = re.compile(r"\b(?:niet|geen|niets|niemand|nooit|zonder|nergens)\b", re.IGNORECASE)
 
 
 def _english_homograph(match: re.Match[str]) -> bool:
-    context = _ENGLISH_CONTEXT.get(_phrase(match))
+    phrase = _phrase(match)
+    before = match.start()
+    if phrase in {"rode", "met"} and _ENGLISH_SUBJECT.search(
+        match.string[max(0, before - 24) : before]
+    ):
+        return True
+    context = _ENGLISH_CONTEXT.get(phrase)
     return context is not None and context.match(match.string, match.end()) is not None
 
 
-def detect(query: str) -> bool:
-    if _COMMAND.match(query):
-        return True
+def has_negation(query: str) -> bool:
+    return _DUTCH_NEGATION.search(query) is not None
+
+
+def is_proper_name(match: re.Match[str]) -> bool:
+    words = match[0].lower().split()
+    if any(word in _SPANS or word in _WEEKDAYS or word in _MONTHS for word in words):
+        return False
+    if words[0] in _COLOR_WORDS:
+        # Keep a sentence-initial adjective or a known object phrase available for translation.
+        return bool(match.string[: match.start()].strip()) and words[1] not in _VISUAL
+    return True
+
+
+def detect_temporal(query: str) -> bool:
     normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in query.split())
     for start, end, alias in temporal_aliases(normalized):
         source = normalized[start:end]
         if alias != source and not _SLASH_DATE.fullmatch(source):
             return True
-    return any(
-        _phrase(match) not in _SHARED_WORDS and not _english_homograph(match)
-        for match in _VISUAL_PATTERN.finditer(query)
-    )
+    return False
+
+
+def detect_visual(query: str) -> bool:
+    if _COMMAND.match(query):
+        return True
+    for match in _VISUAL_PATTERN.finditer(query):
+        phrase = _phrase(match)
+        if _english_homograph(match):
+            continue
+        if phrase not in _SHARED_WORDS:
+            return True
+        if phrase == "rode":
+            next_word = _NEXT_VISUAL_WORD.match(query, match.end())
+            if next_word:
+                noun = next_word[1]
+                if (
+                    noun[0].isupper()
+                    or noun.lower() in _ENGLISH_CAMERA_NOUNS
+                    or noun.lower() in _VISUAL
+                ):
+                    return True
+    return False

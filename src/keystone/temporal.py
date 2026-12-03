@@ -11,6 +11,7 @@ from __future__ import annotations
 import calendar
 import re
 from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -182,7 +183,7 @@ def _localized_tokens(
     query: str, original: list[_Token], language: SearchLanguage, names: tuple[str, ...]
 ) -> tuple[list[_Token], list[range]]:
     """Apply language aliases without losing the source words of unconsumed spans."""
-    literals = iter(protected_spans(query, names))
+    literals = iter(protected_spans(query, names, language))
     literal = next(literals, None)
     starts: dict[int, int] = {}
     ends: dict[int, int] = {}
@@ -536,6 +537,65 @@ def _parse_day_at(
 def _clock_on(day: datetime, hour: int, minute: int) -> datetime:
     return day.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
+def _clock_range_on(
+    day: datetime, start_hour: int, start_minute: int, end_hour: int, end_minute: int
+) -> tuple[datetime, datetime]:
+    start = _clock_on(day, start_hour, start_minute)
+    end = _clock_on(day, end_hour, end_minute)
+    if end <= start:
+        end += timedelta(days=1)
+    return start, end
+
+
+def _wall_as_utc(value: datetime, *, end: bool = False) -> datetime:
+    return datetime.fromtimestamp(_local_epoch_ms(value, end=end) / 1000, UTC)
+
+
+def _clock_radius(clock: datetime, mode: str) -> tuple[datetime, datetime]:
+    # Point searches use the first occurrence of a repeated time and an elapsed radius.
+    target = _wall_as_utc(clock)
+    radius = timedelta(minutes=30 if mode == "around" else 5)
+    return target - radius, target + radius
+
+
+def _intersect_overnight(
+    start: datetime, end: datetime, intervals: Iterable[tuple[datetime, datetime]]
+) -> tuple[datetime, datetime]:
+    floor, ceiling = _wall_as_utc(start), end.astimezone(UTC)
+    intersections = []
+    for lower, upper in intervals:
+        lower = max(floor, _wall_as_utc(lower))
+        upper = min(ceiling, _wall_as_utc(upper, end=True))
+        if lower < upper:
+            intersections.append((lower, upper))
+    if len(intersections) != 1:
+        raise ValueError("The explicit clock constraint must select one non-empty overnight time window")
+    return intersections[0]
+
+
+def _overnight_clock_range(
+    start: datetime, end: datetime, sh: int, sm: int, eh: int, em: int
+) -> tuple[datetime, datetime]:
+    if (sh, sm) == (eh, em):
+        raise ValueError("The explicit clock range must select a non-empty time window")
+    return _intersect_overnight(
+        start, end,
+        (_clock_range_on(start + timedelta(days=offset), sh, sm, eh, em) for offset in (-1, 0, 1)),
+    )
+
+
+def _overnight_clock_bound(
+    start: datetime, end: datetime, mode: str, hour: int, minute: int
+) -> tuple[datetime, datetime]:
+    evening_clock = _clock_on(start, hour, minute)
+    morning_clock = evening_clock + timedelta(days=1)
+    if mode in {"at", "around"}:
+        intervals = [_clock_radius(clock, mode) for clock in (evening_clock, morning_clock)]
+    else:
+        clock = evening_clock if hour >= start.hour else morning_clock
+        intervals = [(clock, end)] if mode in {"since", "after"} else [(start, clock)]
+    return _intersect_overnight(start, end, intervals)
+
 
 def _match_calendar_span(
     tokens: list[_Token], blocked: list[bool], *, localized: bool
@@ -837,6 +897,7 @@ def parse_time_window(
     start: datetime | None = None
     end: datetime | None = None
     tag = ""
+    explicit_clock = False
 
     # 1. Named calendar spans ("this week", "last week", "this past weekend", "last night")
     # Checked before rolling durations so "last week" maps to the previous calendar week (Mon-Mon).
@@ -849,7 +910,7 @@ def parse_time_window(
                 night += timedelta(days=1)
             start, end = night - timedelta(hours=6), night + timedelta(hours=6)
             if language is not None:
-                end = min(end, now)
+                end = min(_wall_as_utc(end, end=True), now.astimezone(UTC))
             tag = "last_night"
         elif raw_span == "earlier today":
             start, end, tag = today, now, "earlier_today"
@@ -865,6 +926,15 @@ def parse_time_window(
         else:
             start, end, tag = monday, now, "this_week"
         mark_consumed(lo, hi)
+        if language is not None and tag == "last_night":
+            if clock_range := _match_clock_range(tokens, blocked):
+                lo, hi, sh, sm, eh, em = clock_range
+                start, end = _overnight_clock_range(start, end, sh, sm, eh, em)
+                mark_consumed(lo, hi)
+            elif clock_bound := _match_clock_bound(tokens, blocked):
+                lo, hi, mode, hour, minute = clock_bound
+                start, end = _overnight_clock_bound(start, end, mode, hour, minute)
+                mark_consumed(lo, hi)
 
     # 2. Rolling elapsed durations ("past 25 minutes", "last 48 hours", "last 2 weeks")
     elif rolling := _match_rolling_duration(tokens, blocked):
@@ -921,11 +991,12 @@ def parse_time_window(
             clock_kind = "bound"
             clock_spec = (mode, h, m)
             mark_consumed(lo, hi)
+        explicit_clock = clock_kind is not None
 
         # 4b. Relative "N units ago" ("two days ago", "a couple hours ago", "30 minutes ago")
         if ago := _match_ago(tokens, blocked):
             lo, hi, qty, unit = ago
-            elapsed_now = now.astimezone(UTC) if language is not None else now
+            elapsed_now = now.astimezone(UTC)
             if qty == 0.5 and unit == "hour":
                 target = elapsed_now - timedelta(minutes=30)
                 start = target - timedelta(minutes=10)
@@ -1017,19 +1088,14 @@ def parse_time_window(
         if not clock_applied:
             if clock_kind == "range":
                 sh, sm, eh, em = clock_spec
-                start = _clock_on(anchor_day, sh, sm)
-                end = _clock_on(anchor_day, eh, em)
-                if end <= start:
-                    end += timedelta(days=1)
+                if language is not None and (sh, sm) == (eh, em):
+                    raise ValueError("The explicit clock range must select a non-empty time window")
+                start, end = _clock_range_on(anchor_day, sh, sm, eh, em)
                 tag = f"{day_tag}_range".lstrip("_")
             elif clock_kind == "bound":
                 mode, h, m = clock_spec
                 clock = _clock_on(anchor_day, h, m)
-                later_than_now = (
-                    _local_epoch_ms(clock, end=False) > now_epoch_ms
-                    if language is not None
-                    else clock > now
-                )
+                later_than_now = _local_epoch_ms(clock, end=False) > now_epoch_ms
                 if mode == "since":
                     if not has_day_anchor and later_than_now:
                         clock -= timedelta(days=1)
@@ -1044,8 +1110,7 @@ def parse_time_window(
                 elif mode in {"before", "until", "till"}:
                     start, end = anchor_day, clock
                 else:
-                    radius = timedelta(minutes=30 if mode == "around" else 5)
-                    start, end = clock - radius, clock + radius
+                    start, end = _clock_radius(clock, mode)
                 tag = f"{day_tag}_{mode}".lstrip("_")
             elif daypart_name is not None:
                 lo_h, hi_h = _DAYPARTS[daypart_name]
@@ -1071,12 +1136,12 @@ def parse_time_window(
     }
     if start is not None and end is not None and tag:
         start_ms = (
-            _local_epoch_ms(start, end=False) if language is not None and start is not now
-            else int(start.timestamp() * 1000)
+            now_epoch_ms if start is now else _local_epoch_ms(start, end=False)
         )
         end_ms = (
-            _local_epoch_ms(end, end=True) if language is not None and end is not now
-            else int(end.timestamp() * 1000)
+            now_epoch_ms if end is now else _local_epoch_ms(end, end=True)
         )
+        if end_ms <= start_ms and (explicit_clock or language is not None):
+            raise ValueError("The search time window contains no elapsed time")
         result.update(startTime=start_ms, endTime=end_ms, timeTag=tag)
     return result

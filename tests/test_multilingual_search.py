@@ -307,3 +307,156 @@ def test_invalid_search_config(tmp_path, setting, error):
     file.write_text(setting)
     with pytest.raises(ValueError, match=error):
         load_config(file)
+
+
+@pytest.mark.parametrize(
+    ("query", "visual"),
+    [
+        ("person who rode past the house", "person who rode past the house"),
+        ("person who rode past the house gisteren", "person who rode past the house"),
+        ("rode auto gisteren", "red car"),
+        ("rode fiets", "red bicycle"),
+        ("person on a red bicycle yesterday", "person on a red bicycle"),
+        (
+            "person who rode past the house naast rode auto",
+            "person who rode past the house next to red car",
+        ),
+        ("persoon bij Rode Kruis gisteren", "person near Rode Kruis"),
+        ('persoon bij "Rode Kruis" gisteren', 'person near "Rode Kruis"'),
+        ("witte Tesla gisteren", "white Tesla"),
+        ("Rode Tesla gisteren", "red Tesla"),
+        ("Rode Auto gisteren", "red car"),
+        ("rode auto bij het Rode Kruis", "red car near the Rode Kruis"),
+        ("persoon bij New Groene Poort", "person near New Groene Poort"),
+        ("Rode auto naast witte Tesla NL-123-A", "red car next to white Tesla NL-123-A"),
+    ],
+)
+async def test_review_visual_language_and_names(monkeypatch, query, visual):
+    monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
+    config = Config()
+    config.search.language = "auto"
+    config.search.translation.enabled = True
+    svc, embed = service(config)
+
+    await svc._handle_nl_parse({"querySentence": query})
+    embed.embed_text.assert_awaited_once_with(visual)
+
+
+@pytest.mark.parametrize("query", ["rode", "person who rode past the house"])
+def test_review_ambiguous_homograph_is_not_a_dutch_signal(query):
+    assert select_language(query, "auto", "en", ()) is None
+
+
+@pytest.mark.parametrize(
+    ("query", "visual", "now", "start", "end"),
+    [
+        (
+            "rode auto vannacht tussen 01 en 03 uur",
+            "rode auto",
+            "2026-12-03 04:00",
+            "2026-12-03 01:00",
+            "2026-12-03 03:00",
+        ),
+        (
+            "persoon vannacht om 02:30",
+            "persoon",
+            "2026-12-03 04:00",
+            "2026-12-03 02:25",
+            "2026-12-03 02:35",
+        ),
+        (
+            "kat afgelopen nacht tussen 23 en 02 uur",
+            "kat",
+            "2026-12-03 07:00",
+            "2026-12-02 23:00",
+            "2026-12-03 02:00",
+        ),
+        (
+            "rode auto vannacht tussen 01 en 03 uur",
+            "rode auto",
+            "2026-12-03 02:00",
+            "2026-12-03 01:00",
+            "2026-12-03 02:00",
+        ),
+        (
+            "auto gisteren tussen 14 en 16 uur",
+            "auto",
+            "2026-12-03 07:00",
+            "2026-12-02 14:00",
+            "2026-12-02 16:00",
+        ),
+        (
+            "hond om 03:00",
+            "hond",
+            "2026-03-29 12:00",
+            "2026-03-29 01:55+01:00",
+            "2026-03-29 03:05+02:00",
+        ),
+        (
+            "hond om 02:30",
+            "hond",
+            "2026-03-29 12:00",
+            "2026-03-29 01:55+01:00",
+            "2026-03-29 03:05+02:00",
+        ),
+        (
+            "hond om 02:30",
+            "hond",
+            "2026-10-25 12:00",
+            "2026-10-25 02:25+02:00",
+            "2026-10-25 02:35+02:00",
+        ),
+        (
+            "hond om 03:00",
+            "hond",
+            "2026-10-25 12:00",
+            "2026-10-25 02:55+01:00",
+            "2026-10-25 03:05+01:00",
+        ),
+        (
+            "hond vannacht tussen 23 en 04 uur",
+            "hond",
+            "2026-03-29 12:00",
+            "2026-03-28 23:00+01:00",
+            "2026-03-29 04:00+02:00",
+        ),
+        (
+            "hond vannacht",
+            "hond",
+            "2026-10-25 12:00",
+            "2026-10-24 18:00+02:00",
+            "2026-10-25 06:00+01:00",
+        ),
+        (
+            "hond vannacht",
+            "hond",
+            "2026-03-29 12:00",
+            "2026-03-28 18:00+01:00",
+            "2026-03-29 06:00+02:00",
+        ),
+    ],
+)
+def test_review_overnight_and_dst(query, visual, now, start, end):
+    result = parse_time_window(query, ms(now), TZ.key, language=DUTCH)
+    assert result["visualQuery"] == visual
+    assert (result["startTime"], result["endTime"]) == (ms(start), ms(end))
+
+
+@pytest.mark.parametrize(
+    ("query", "now"),
+    [
+        ("auto tussen 02:10 en 02:20", "2026-03-29 12:00"),
+        ("auto vannacht tussen 01 en 03 uur", "2026-12-03 19:00"),
+    ],
+)
+def test_review_empty_explicit_window_is_reported(query, now):
+    with pytest.raises(ValueError, match="time window"):
+        parse_time_window(query, ms(now), TZ.key, language=DUTCH)
+
+
+def test_review_english_clock_radius_is_elapsed_at_dst():
+    result = parse_time_window("dog at 03:00", ms("2026-03-29 12:00"), TZ.key)
+    assert (result["startTime"], result["endTime"]) == (
+        ms("2026-03-29 01:55+01:00"),
+        ms("2026-03-29 03:05+02:00"),
+    )

@@ -343,3 +343,297 @@ def test_ollama_model_required_only_when_backend_is_used(tmp_path):
         "http://127.0.0.1:11434",
         "translation-test",
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "contradictory", "valid"),
+    [
+        ("persoon die niets draagt", "person carrying something", "person carrying nothing"),
+        ("persoon zonder rugzak", "person carrying a backpack", "person without a backpack"),
+        ("auto zonder aanhanger", "car towing a trailer", "car without a trailer"),
+        ("man die geen jas draagt", "man in a jacket", "man not wearing a jacket"),
+        ("niemand bij de voordeur", "someone at the front door", "nobody at the front door"),
+        ("nooit een auto", "a car", "never a car"),
+        ("nergens een pakket", "a package somewhere", "no package anywhere"),
+        ("persoon rent niet", "person running", "person not running"),
+    ],
+)
+async def test_review_source_negation_is_validated_and_rejections_are_not_cached(
+    monkeypatch, source, contradictory, valid
+):
+    translator = client()
+    request = AsyncMock(side_effect=[contradictory, valid])
+    monkeypatch.setattr(translator, "_request", request)
+    assert await translator.translate(source, DUTCH) is None
+    assert await translator.translate(source, DUTCH) == valid
+    assert await translator.translate(source, DUTCH) == valid
+    assert request.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("query", "masked", "model_output", "expected"),
+    [
+        (
+            "persoon bij Rode Kruis",
+            "persoon bij <keep0>",
+            "person near <keep0>",
+            "person near Rode Kruis",
+        ),
+        (
+            'persoon bij "Rode Kruis"',
+            "persoon bij <keep0>",
+            "person near <keep0>",
+            'person near "Rode Kruis"',
+        ),
+        (
+            "Rode auto bij New Groene Poort",
+            "Rode auto bij <keep0>",
+            "red car near <keep0>",
+            "red car near New Groene Poort",
+        ),
+        (
+            "witte Tesla AB-123-C",
+            "witte <keep0> <keep1>",
+            "white <keep0> <keep1>",
+            "white Tesla AB-123-C",
+        ),
+    ],
+)
+async def test_review_masks_full_proper_names(monkeypatch, query, masked, model_output, expected):
+    translator = client()
+    request = AsyncMock(return_value=model_output)
+    monkeypatch.setattr(translator, "_request", request)
+    assert await translator.translate(query, DUTCH) == expected
+    request.assert_awaited_once_with(masked, "Dutch")
+
+
+@pytest.mark.parametrize("provider", ["ollama", "OLLAMA", "oLLaMa", " OLLAMA "])
+def test_review_ollama_provider_spellings_reuse_vision(tmp_path, monkeypatch, provider):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "vision:\n  provider: ollama\n  base_url: http://192.0.2.10:11434/api\n  model: vision-test\n"
+        "search:\n  language: nl\n  translation:\n    enabled: true\n    backend: ollama\n"
+    )
+    monkeypatch.setenv("KEYSTONE_VISION_PROVIDER", provider)
+    config = load_config(path)
+    assert config.vision.provider == "ollama"
+    assert config.search_ollama_settings() == ("http://192.0.2.10:11434/api", "vision-test")
+
+
+@pytest.mark.parametrize("provider", ["disabled", "OpenAI-Compatible"])
+def test_review_non_ollama_vision_does_not_supply_translation_settings(
+    tmp_path, monkeypatch, provider
+):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"vision:\n  provider: {provider}\n  base_url: https://192.0.2.23/v1\n  model: vision-test\n"
+        "search:\n  language: nl\n  translation:\n    enabled: true\n    backend: ollama\n"
+    )
+    with pytest.raises(ValueError, match="ollama.model"):
+        load_config(path)
+    monkeypatch.setenv("KEYSTONE_SEARCH_TRANSLATION_OLLAMA_MODEL", "translation-test")
+    assert load_config(path).search_ollama_settings() == (
+        "http://127.0.0.1:11434",
+        "translation-test",
+    )
+    monkeypatch.setenv("KEYSTONE_SEARCH_TRANSLATION_OLLAMA_BASE_URL", "http://192.0.2.10:11434")
+    assert load_config(path).search_ollama_settings() == (
+        "http://192.0.2.10:11434",
+        "translation-test",
+    )
+
+
+class SearchSocket:
+    def __init__(self):
+        self.incoming = asyncio.Queue()
+        self.outgoing = asyncio.Queue()
+        self.closed = False
+        self.close_read = asyncio.Event()
+
+    def send_request(self, action, body):
+        req_id, wire = make_request(action, body)
+        self.incoming.put_nowait(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=wire))
+        return req_id
+
+    def disconnect(self):
+        self.closed = True
+        self.incoming.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        frame = await self.incoming.get()
+        if frame is None:
+            self.close_read.set()
+            raise StopAsyncIteration
+        return frame
+
+    async def send_bytes(self, wire):
+        await self.outgoing.put(decode_message(wire))
+
+
+def attach_search_socket(svc):
+    socket = SearchSocket()
+    svc.store.mac = "020000000001"
+    svc._session = MagicMock(closed=False, close=AsyncMock())
+    svc._session.ws_connect.return_value.__aenter__.return_value = socket
+    svc._task = asyncio.create_task(svc._connect_once())
+    return socket
+
+
+async def test_review_websocket_slow_translation_does_not_block_other_requests(monkeypatch):
+    svc, embedder = ollama_service()
+    svc.search_config.language = "auto"
+    svc.config.controller.host = "192.0.2.10"
+    image = b"test-frame"
+    embedder.embed_image_crops = AsyncMock(return_value=[[0.1] * 768])
+    media = MagicMock(status=200)
+    media.content.readexactly = AsyncMock(side_effect=asyncio.IncompleteReadError(image, 20))
+    svc._media_session = MagicMock(closed=False, close=AsyncMock())
+    svc._media_session.get.return_value.__aenter__.return_value = media
+    started = asyncio.Event()
+
+    async def hang(text, language):
+        started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(svc._translator, "_request", hang)
+    socket = attach_search_socket(svc)
+    try:
+        slow_id = socket.send_request("NL_PARSE", {"querySentence": "rode auto"})
+        await asyncio.wait_for(started.wait(), 1)
+        image_id = socket.send_request(
+            "IMAGE_SEARCH", {"imgUri": "https://192.0.2.10:7444/internal/files/test"}
+        )
+        english_id = socket.send_request("NL_PARSE", {"querySentence": "red car"})
+        replies = [await asyncio.wait_for(socket.outgoing.get(), 1) for _ in range(3)]
+        assert [response.header["id"] for response in replies] == [slow_id, image_id, english_id]
+        assert all(response.header["errorCode"] == 0 for response in replies)
+        assert replies[1].body["imgEmbed"]
+        embedder.embed_image_crops.assert_awaited_once_with(image, [(0.0, 0.0, 1.0, 1.0)])
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_review_websocket_cleans_up_pending_translation(monkeypatch, disconnect):
+    svc, _ = ollama_service()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hang(text, language):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(svc._translator, "_request", hang)
+    socket = attach_search_socket(svc)
+    try:
+        socket.send_request("NL_PARSE", {"querySentence": "rode auto"})
+        await asyncio.wait_for(started.wait(), 1)
+        if disconnect:
+            socket.disconnect()
+            await asyncio.wait_for(asyncio.shield(svc._task), 1)
+        else:
+            await asyncio.wait_for(svc.stop(), 1)
+        assert cancelled.is_set()
+        assert not svc._translator._in_flight
+        assert not svc.connected
+        assert socket.outgoing.empty()
+    finally:
+        await svc.stop()
+
+
+async def test_review_english_visual_query_with_dutch_time_skips_ollama(monkeypatch):
+    svc, embedder = ollama_service()
+    svc.search_config.language = "auto"
+    request = AsyncMock()
+    monkeypatch.setattr(svc._translator, "_request", request)
+    result = await svc._handle_nl_parse(
+        {"querySentence": "person who rode past the house gisteren"}
+    )
+    assert result["timeTag"] == "yesterday"
+    request.assert_not_awaited()
+    embedder.embed_text.assert_awaited_once_with("person who rode past the house")
+
+
+async def test_review_websocket_backpressures_pending_requests(monkeypatch):
+    svc, _ = ollama_service()
+    capacity_used = asyncio.Event()
+    release = asyncio.Event()
+    started = 0
+
+    async def stalled_frame(wire, **kwargs):
+        nonlocal started
+        started += 1
+        if started == 4:
+            capacity_used.set()
+        await release.wait()
+        return await handle_frame(wire, **kwargs)
+
+    handle_frame = svc.handle_frame
+    monkeypatch.setattr(svc, "handle_frame", stalled_frame)
+    svc.search_config.language = "en"
+    socket = attach_search_socket(svc)
+    try:
+        ids = [socket.send_request("NL_PARSE", {"querySentence": "red car"}) for _ in range(12)]
+        await asyncio.wait_for(capacity_used.wait(), 1)
+        assert started == 4
+        release.set()
+        replies = [await asyncio.wait_for(socket.outgoing.get(), 1) for _ in ids]
+        assert [response.header["id"] for response in replies] == ids
+    finally:
+        release.set()
+        await svc.stop()
+
+
+async def test_review_websocket_drains_running_inference_before_reconnecting(monkeypatch):
+    svc, embedder = ollama_service()
+    svc.search_config.language = "en"
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def embed(visual):
+        started.set()
+        await release.wait()
+        finished.set()
+        return [0.1] * 768
+
+    embedder.embed_text.side_effect = embed
+    socket = attach_search_socket(svc)
+    try:
+        socket.send_request("NL_PARSE", {"querySentence": "red car"})
+        await asyncio.wait_for(started.wait(), 1)
+        socket.disconnect()
+        await asyncio.wait_for(socket.close_read.wait(), 1)
+        assert not svc._task.done()
+        assert not finished.is_set()
+        release.set()
+        await asyncio.wait_for(asyncio.shield(svc._task), 1)
+        assert finished.is_set()
+        assert not svc.connected
+        assert socket.outgoing.empty()
+
+        new_socket = attach_search_socket(svc)
+        request_id = new_socket.send_request("NL_PARSE", {"querySentence": "blue car"})
+        assert (await asyncio.wait_for(new_socket.outgoing.get(), 1)).header["id"] == request_id
+    finally:
+        release.set()
+        await svc.stop()
+
+
+def test_review_explicit_yaml_translation_settings_take_precedence(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "vision:\n  provider: OLLAMA\n  base_url: http://192.0.2.10:11434\n  model: vision-test\n"
+        "search:\n  language: nl\n  translation:\n    enabled: true\n    backend: ollama\n"
+        "    ollama:\n      base_url: http://192.0.2.11:11434\n      model: translation-test\n"
+    )
+    assert load_config(path).search_ollama_settings() == (
+        "http://192.0.2.11:11434",
+        "translation-test",
+    )

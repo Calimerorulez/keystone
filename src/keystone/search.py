@@ -8,6 +8,7 @@ import logging
 import re
 import ssl
 import time
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,6 +30,7 @@ __all__ = ["SearchService", "parse_time_window"]
 
 LOG = logging.getLogger(__name__)
 MAX_SEARCH_IMAGE_BYTES = 6 * 1024 * 1024
+_MAX_PENDING_REQUESTS = 4
 
 
 class SearchService:
@@ -66,6 +68,7 @@ class SearchService:
             vocab, embedder, cache_dir=cache_dir
         )
 
+        self._inference_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._warmup_task: asyncio.Task[None] | None = None
         self._session: aiohttp.ClientSession | None = None
@@ -94,9 +97,24 @@ class SearchService:
             )
         return self._session
 
+    async def _infer[T](self, run: Callable[[], Coroutine[Any, Any, T]]) -> T:
+        async with self._inference_lock:
+            task = asyncio.create_task(run())
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Cancelling an asyncio wait cannot stop ONNX running in a thread.
+                # Hold the slot even if shutdown interrupts the drain a second time.
+                while not task.done():
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(task)
+                if not task.cancelled():
+                    task.exception()
+                raise
+
     async def _warm_semantic_index(self) -> None:
         try:
-            await self.semantic_index.prepare()
+            await self._infer(self.semantic_index.prepare)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -124,11 +142,12 @@ class SearchService:
         self._task = asyncio.create_task(self._run_loop(), name="keystone-search")
 
     async def stop(self) -> None:
-        for task in (self._warmup_task, self._task):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        tasks = [task for task in (self._warmup_task, self._task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         self._warmup_task = None
         self._task = None
         for sess in (self._session, self._media_session):
@@ -171,26 +190,62 @@ class SearchService:
 
     async def _connect_once(self) -> None:
         assert self._session is not None
-        async with self._session.ws_connect(
-            self.search_url,
-            headers={"x-ident": self.store.mac.lower()},
-            protocols=("ucp4",),
-            heartbeat=30,
-            max_msg_size=MAX_RECORD_BYTES,
-        ) as ws:
-            self.connected = True
-            self.last_error = None
-            LOG.info("Connected Find Anything search WSS to %s", self.search_url)
+        try:
+            async with self._session.ws_connect(
+                self.search_url,
+                headers={"x-ident": self.store.mac.lower()},
+                protocols=("ucp4",),
+                heartbeat=30,
+                max_msg_size=MAX_RECORD_BYTES,
+            ) as ws:
+                self.connected = True
+                self.last_error = None
+                LOG.info("Connected Find Anything search WSS to %s", self.search_url)
+                await self._serve_requests(ws)
+        finally:
+            self.connected = False
+            if self._translator is not None:
+                await self._translator.close()
+
+    async def _serve_requests(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        pending: set[asyncio.Task[bytes | None]] = set()
+        replies: asyncio.Queue[asyncio.Task[bytes | None]] = asyncio.Queue(_MAX_PENDING_REQUESTS)
+        slots = asyncio.BoundedSemaphore(_MAX_PENDING_REQUESTS)
+        skip_translation = asyncio.Event()
+
+        async def send_replies() -> None:
+            # Protect's tolerance for out-of-order replies is undocumented.
+            while True:
+                task = await replies.get()
+                reply = await asyncio.shield(task)
+                if reply is not None and not ws.closed:
+                    await ws.send_bytes(reply)
+                pending.remove(task)
+                if len(pending) <= 1:
+                    skip_translation.clear()
+                slots.release()
+
+        async with asyncio.TaskGroup() as group:
+            writer = group.create_task(send_replies())
             async for frame in ws:
                 if frame.type == aiohttp.WSMsgType.BINARY:
-                    reply = await self.handle_frame(frame.data)
-                    if reply is not None and not ws.closed:
-                        await ws.send_bytes(reply)
+                    await slots.acquire()
+                    if pending:
+                        skip_translation.set()
+                    task = group.create_task(
+                        self.handle_frame(frame.data, skip_translation=skip_translation)
+                    )
+                    pending.add(task)
+                    replies.put_nowait(task)
                 elif frame.type == aiohttp.WSMsgType.ERROR:
                     raise ConnectionError("Search WebSocket transport error")
-        self.connected = False
+            writer.cancel()
+            for task in pending:
+                task.cancel()
 
-    async def handle_frame(self, wire: bytes) -> bytes | None:
+    async def handle_frame(
+        self, wire: bytes, *, skip_translation: asyncio.Event | None = None
+    ) -> bytes | None:
         msg = decode_message(wire)
         if msg.header.get("type") != "request":
             return None
@@ -199,7 +254,7 @@ class SearchService:
 
         try:
             if action == "NL_PARSE":
-                result = await self._handle_nl_parse(msg.body)
+                result = await self._handle_nl_parse(msg.body, skip_translation=skip_translation)
             elif action == "IMAGE_SEARCH":
                 result = await self._handle_image_search(msg.body)
             else:
@@ -209,7 +264,9 @@ class SearchService:
             LOG.warning("Search %s failed: %s", action, exc)
             return make_response(req_id, {}, error=str(exc), error_code=5)
 
-    async def _handle_nl_parse(self, body: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_nl_parse(
+        self, body: dict[str, Any], *, skip_translation: asyncio.Event | None = None
+    ) -> dict[str, Any]:
         query = str(body.get("querySentence") or "").strip()
         if not query:
             raise ValueError("Empty querySentence")
@@ -226,15 +283,21 @@ class SearchService:
         )
         visual = time_filters.pop("visualQuery")
         translation = self.search_config.translation
-        if language is not None and visual and translation.enabled:
+        visual_language = select_language(
+            visual, self.search_config.language, self.search_config.auto_default_language,
+            nicknames, visual_only=True,
+        ) if visual and translation.enabled else None
+        if visual_language is not None:
             if self._translator is not None:
-                translated = await self._translator.translate(visual, language, nicknames)
+                translated = await self._translator.translate(
+                    visual, visual_language, nicknames, interrupt=skip_translation
+                )
                 if translated is not None:
                     visual = translated
                 elif not translation.fallback_to_original:
                     raise RuntimeError("Find Anything query translation unavailable")
             elif translation.backend == "dictionary":
-                visual = translate_dictionary(visual, language, nicknames)
+                visual = translate_dictionary(visual, visual_language, nicknames)
 
         # Resolve configured household vehicle nicknames before semantic tag extraction so a
         # nickname like "Blueberry" maps to vehicle tags instead of fruit tags.
@@ -253,9 +316,11 @@ class SearchService:
                 )
         remaining = " ".join(remaining.split()).strip(" ,.!?")
 
-        analysis = await self.semantic_index.analyze_query(
-            remaining,
-            embed_query=visual if language is not None else (visual or query),
+        analysis = await self._infer(
+            lambda: self.semantic_index.analyze_query(
+                remaining,
+                embed_query=visual if language is not None else (visual or query),
+            )
         )
         key_tags = nickname_tags + analysis.key_tags
         object_types = list(analysis.object_types)
@@ -304,10 +369,15 @@ class SearchService:
         async with self._media_session.get(uri, headers=headers, allow_redirects=False) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Protect image fetch returned HTTP {resp.status}")
-            img_bytes = await resp.read()
-            if len(img_bytes) > MAX_SEARCH_IMAGE_BYTES:
+            try:
+                await resp.content.readexactly(MAX_SEARCH_IMAGE_BYTES + 1)
+            except asyncio.IncompleteReadError as exc:
+                img_bytes = exc.partial
+            else:
                 raise ValueError("Search image exceeds maximum size")
 
-        vectors = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
+        vectors = await self._infer(
+            lambda: self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
+        )
         self.image_queries_served += 1
         return {"imgEmbed": [round(v, 6) for v in vectors[0]]}

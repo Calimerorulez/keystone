@@ -666,7 +666,7 @@ class Config:
 
     def search_ollama_settings(self) -> tuple[str, str]:
         ollama = self.search.translation.ollama
-        reuse_vision = self.vision.provider == "ollama"
+        reuse_vision = self.vision.provider.strip().lower() == "ollama"
         base_url = ollama.base_url or (self.vision.base_url if reuse_vision else VisionConfig.base_url)
         model = ollama.model or (self.vision.model if reuse_vision else "")
         _validate_search_ollama_url(base_url)
@@ -678,6 +678,7 @@ class Config:
         """Normalize and validate vision.* layout and cross-camera settings."""
         from .vlm import normalize_frame_layout
 
+        self.vision.provider = self.vision.provider.strip().lower()
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
