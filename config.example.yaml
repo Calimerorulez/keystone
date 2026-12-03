@@ -137,6 +137,14 @@ embeddings:
   retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
 
+# Find Anything query language. Set language: nl and translation.enabled: true for offline Dutch.
+search:
+  language: en                # en | nl | auto
+  auto_default_language: en   # en | nl, used when auto has no clear match
+  translation:
+    enabled: false
+    backend: dictionary       # none | dictionary
+
 # Optional local face recognition (SCRFD + 512-dim ArcFace). Disabled by default.
 # Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
 # NOTE: InsightFace model weights are downloaded at runtime and licensed for non-commercial research only.

@@ -9,10 +9,14 @@ using pure stdlib ``datetime`` arithmetic.
 from __future__ import annotations
 
 import calendar
+import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .languages import SearchLanguage, protected_spans
 
 _WORD_NUMBERS: dict[str, int] = {
     "a": 1,
@@ -172,6 +176,66 @@ def _normalize_token(raw: str) -> str:
 
 def _tokenize(query: str) -> list[_Token]:
     return [_Token(raw, _normalize_token(raw)) for raw in (query or "").split()]
+
+
+def _localized_tokens(
+    query: str, original: list[_Token], language: SearchLanguage, names: tuple[str, ...]
+) -> tuple[list[_Token], list[range]]:
+    """Apply language aliases without losing the source words of unconsumed spans."""
+    literals = iter(protected_spans(query, names))
+    literal = next(literals, None)
+    starts: dict[int, int] = {}
+    ends: dict[int, int] = {}
+    offset = 0
+    for i, (word, token) in enumerate(zip(re.finditer(r"\S+", query), original, strict=True)):
+        while literal is not None and literal.end() <= word.start():
+            literal = next(literals, None)
+        protected = literal is not None and literal.start() < word.end()
+        norm = token.norm if not protected and token.norm else "\0"
+        original[i] = _Token(token.raw, norm)
+        starts[offset] = i
+        offset += len(norm)
+        ends[offset] = i + 1
+        offset += 1
+
+    source = " ".join(token.norm for token in original)
+    aliases = {
+        starts[lo]: (ends[hi], replacement)
+        for lo, hi, replacement in language.temporal_aliases(source)
+    }
+    tokens: list[_Token] = []
+    sources: list[range] = []
+    i = 0
+    while i < len(original):
+        if i in aliases:
+            end, replacement = aliases[i]
+            translated = _tokenize(replacement)
+            tokens.extend(translated)
+            sources.extend([range(i, end)] * len(translated))
+        else:
+            end = i + 1
+            tokens.append(original[i])
+            sources.append(range(i, end))
+        i = end
+    return tokens, sources
+
+
+def _local_epoch_ms(value: datetime, *, end: bool) -> int:
+    """Resolve repeated and skipped local wall times at the edges of an interval."""
+    wall = value.replace(tzinfo=None)
+    stamp = int(value.replace(fold=0).timestamp() * 1000)
+    other = int(value.replace(fold=1).timestamp() * 1000)
+    if stamp == other:
+        return stamp
+
+    def local_wall(epoch_ms: int) -> datetime:
+        return datetime.fromtimestamp(epoch_ms / 1000, value.tzinfo).replace(tzinfo=None)
+
+    first, last = sorted((stamp, other))
+    if local_wall(first) == wall:
+        return last if end else first
+    # In a forward gap, snap both edges to the first real instant after the gap.
+    return first + bisect_left(range(first, last + 1), wall, key=local_wall)
 
 
 def _mark_protected(tokens: list[_Token]) -> list[bool]:
@@ -474,15 +538,16 @@ def _clock_on(day: datetime, hour: int, minute: int) -> datetime:
 
 
 def _match_calendar_span(
-    tokens: list[_Token], blocked: list[bool]
+    tokens: list[_Token], blocked: list[bool], *, localized: bool
 ) -> tuple[int, int, str] | None:
+    phrases = (*_SPAN_PHRASES, ("recent_overnight",)) if localized else _SPAN_PHRASES
     for i in range(len(tokens)):
         if blocked[i]:
             continue
         pos = i + 1 if tokens[i].norm in _SPAN_PREPS else i
         if _span_free(blocked, pos, pos + 1) and tokens[pos].norm == "the":
             pos += 1
-        for phrase in _SPAN_PHRASES:
+        for phrase in phrases:
             if _matches_seq(tokens, blocked, pos, phrase):
                 return i, pos + len(phrase), " ".join(phrase)
     return None
@@ -735,7 +800,14 @@ def _clean_visual_tokens(tokens: list[_Token], *, stripped_time: bool) -> str:
     return " ".join(tok.raw for tok in remaining).strip(" ,.!?")
 
 
-def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> dict[str, Any]:
+def parse_time_window(
+    query: str,
+    now_epoch_ms: int,
+    tz_name: str = "UTC",
+    *,
+    language: SearchLanguage | None = None,
+    protected_names: tuple[str, ...] = (),
+) -> dict[str, Any]:
     """Parse temporal constraints from a natural-language Find Anything query.
 
     Returns ``{"visualQuery": str}`` plus optional ``startTime`` (epoch ms),
@@ -748,7 +820,12 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
 
     now = datetime.fromtimestamp(now_epoch_ms / 1000, tz)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    tokens = _tokenize(query)
+    original = _tokenize(query)
+    tokens, sources = (
+        _localized_tokens(query, original, language, protected_names)
+        if language is not None
+        else (original, [])
+    )
     blocked = _mark_protected(tokens)
     consumed = [False] * len(tokens)
 
@@ -763,11 +840,17 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
 
     # 1. Named calendar spans ("this week", "last week", "this past weekend", "last night")
     # Checked before rolling durations so "last week" maps to the previous calendar week (Mon-Mon).
-    if span := _match_calendar_span(tokens, blocked):
+    if span := _match_calendar_span(tokens, blocked, localized=language is not None):
         lo, hi, raw_span = span
         monday = today - timedelta(days=today.weekday())
-        if raw_span == "last night":
-            start, end, tag = today - timedelta(hours=6), today + timedelta(hours=6), "last_night"
+        if raw_span in {"last night", "recent_overnight"}:
+            night = today
+            if raw_span == "recent_overnight" and now.hour >= 18:
+                night += timedelta(days=1)
+            start, end = night - timedelta(hours=6), night + timedelta(hours=6)
+            if language is not None:
+                end = min(end, now)
+            tag = "last_night"
         elif raw_span == "earlier today":
             start, end, tag = today, now, "earlier_today"
         elif "weekend" in raw_span:
@@ -842,28 +925,29 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
         # 4b. Relative "N units ago" ("two days ago", "a couple hours ago", "30 minutes ago")
         if ago := _match_ago(tokens, blocked):
             lo, hi, qty, unit = ago
+            elapsed_now = now.astimezone(UTC) if language is not None else now
             if qty == 0.5 and unit == "hour":
-                target = now - timedelta(minutes=30)
+                target = elapsed_now - timedelta(minutes=30)
                 start = target - timedelta(minutes=10)
-                end = min(now, target + timedelta(minutes=10))
+                end = min(elapsed_now, target + timedelta(minutes=10))
                 tag = "30_minutes_ago"
                 clock_applied = True
             elif qty == 0.5 and unit == "day":
-                target = now - timedelta(hours=12)
+                target = elapsed_now - timedelta(hours=12)
                 start = target - timedelta(minutes=30)
-                end = min(now, target + timedelta(minutes=30))
+                end = min(elapsed_now, target + timedelta(minutes=30))
                 tag = "12_hours_ago"
                 clock_applied = True
             elif unit == "minute":
-                target = now - timedelta(minutes=qty)
+                target = elapsed_now - timedelta(minutes=qty)
                 start = target - timedelta(minutes=10)
-                end = min(now, target + timedelta(minutes=10))
+                end = min(elapsed_now, target + timedelta(minutes=10))
                 tag = "30_seconds_ago" if qty == 0.5 else f"{int(qty)}_minutes_ago"
                 clock_applied = True
             elif unit == "hour":
-                target = now - timedelta(hours=qty)
+                target = elapsed_now - timedelta(hours=qty)
                 start = target - timedelta(minutes=30)
-                end = min(now, target + timedelta(minutes=30))
+                end = min(elapsed_now, target + timedelta(minutes=30))
                 tag = f"{int(qty)}_hours_ago"
                 clock_applied = True
             elif unit == "day":
@@ -941,15 +1025,20 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
             elif clock_kind == "bound":
                 mode, h, m = clock_spec
                 clock = _clock_on(anchor_day, h, m)
+                later_than_now = (
+                    _local_epoch_ms(clock, end=False) > now_epoch_ms
+                    if language is not None
+                    else clock > now
+                )
                 if mode == "since":
-                    if not has_day_anchor and clock > now:
+                    if not has_day_anchor and later_than_now:
                         clock -= timedelta(days=1)
                     start, end = clock, now
                 elif mode == "after":
                     start = clock
                     end = (
                         now
-                        if (not has_day_anchor and anchor_day == today and clock <= now)
+                        if (not has_day_anchor and anchor_day == today and not later_than_now)
                         else anchor_day + timedelta(days=1)
                     )
                 elif mode in {"before", "until", "till"}:
@@ -969,14 +1058,25 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
                 end = now if day_tag == "today" else anchor_day + timedelta(days=1)
                 tag = day_tag
 
-    remaining_tokens = [tok for tok, used in zip(tokens, consumed, strict=True) if not used]
+    if language is not None:
+        used_indices = {
+            i for source, used in zip(sources, consumed, strict=True) if used for i in source
+        }
+        remaining_tokens = [token for i, token in enumerate(original) if i not in used_indices]
+    else:
+        remaining_tokens = [tok for tok, used in zip(tokens, consumed, strict=True) if not used]
+    visual = _clean_visual_tokens(remaining_tokens, stripped_time=any(consumed))
     result: dict[str, Any] = {
-        "visualQuery": _clean_visual_tokens(remaining_tokens, stripped_time=any(consumed))
+        "visualQuery": language.strip_command(visual) if language is not None else visual
     }
     if start is not None and end is not None and tag:
-        result.update(
-            startTime=int(start.timestamp() * 1000),
-            endTime=int(end.timestamp() * 1000),
-            timeTag=tag,
+        start_ms = (
+            _local_epoch_ms(start, end=False) if language is not None and start is not now
+            else int(start.timestamp() * 1000)
         )
+        end_ms = (
+            _local_epoch_ms(end, end=True) if language is not None and end is not now
+            else int(end.timestamp() * 1000)
+        )
+        result.update(startTime=start_ms, endTime=end_ms, timeTag=tag)
     return result

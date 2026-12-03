@@ -1,0 +1,389 @@
+"""Dutch visual vocabulary and aliases for Keystone's temporal grammar."""
+
+from __future__ import annotations
+
+import calendar
+import re
+from collections.abc import Iterable, Iterator
+from datetime import date
+
+NAME = "Dutch"
+
+# Inflections are explicit so unknown words, identifiers and compounds stay intact.
+_GROUPS = {
+    "person": "persoon iemand",
+    "people": "personen mensen",
+    "man": "man",
+    "men": "mannen",
+    "woman": "vrouw",
+    "women": "vrouwen",
+    "child": "kind",
+    "children": "kinderen",
+    "car": "auto",
+    "cars": "auto's auto’s wagens",
+    "van": "bestelbus bestelwagen busje",
+    "vans": "bestelbussen bestelwagens busjes",
+    "truck": "vrachtwagen vrachtauto",
+    "trucks": "vrachtwagens vrachtauto's vrachtauto’s",
+    "bicycle": "fiets",
+    "bicycles": "fietsen",
+    "cyclist": "fietser",
+    "cyclists": "fietsers",
+    "motorcycle": "motorfiets",
+    "motorcycles": "motorfietsen",
+    "dog": "hond",
+    "dogs": "honden",
+    "cat": "kat poes",
+    "cats": "katten poezen",
+    "bird": "vogel",
+    "birds": "vogels",
+    "package": "pakket pakje",
+    "packages": "pakketten pakjes",
+    "backpack": "rugzak",
+    "backpacks": "rugzakken",
+    "delivery person": "bezorger pakketbezorger postbode",
+    "delivery people": "bezorgers pakketbezorgers postbodes",
+    "delivery van": "bezorgbus bezorgwagen",
+    "jacket": "jas",
+    "jackets": "jassen",
+    "coat": "regenjas",
+    "hoodie": "capuchontrui",
+    "hat": "hoed",
+    "bag": "tas",
+    "box": "doos",
+    "boxes": "dozen",
+    "umbrella": "paraplu",
+    "driveway": "oprit",
+    "door": "deur",
+    "front door": "voordeur",
+    "gate": "poort hek",
+    "garden": "tuin",
+    "street": "straat",
+    "red": "rood rode",
+    "white": "wit witte",
+    "black": "zwart zwarte",
+    "blue": "blauw blauwe",
+    "green": "groen groene",
+    "gray": "grijs grijze",
+    "yellow": "geel gele",
+    "brown": "bruin bruine",
+    "orange": "oranje",
+    "purple": "paars paarse",
+    "pink": "roze",
+    "walking": "loopt lopen wandelend wandelt wandelen",
+    "running": "rent rennen rennend hardloopt hardlopen",
+    "driving": "rijdt rijden rijdend",
+    "parking": "parkeert parkeren",
+    "parked": "geparkeerd geparkeerde",
+    "arriving": "arriveert aankomt aankomen",
+    "entering": "betreedt binnenkomt binnenkomen",
+    "leaving": "vertrekt vertrekken weggaat weggaan",
+    "approaching": "nadert naderen",
+    "carrying": "draagt dragen",
+    "dropping off": "bezorgt bezorgen aflevert afleveren",
+    "with": "met",
+    "without": "zonder",
+    "next to": "naast",
+    "behind": "achter",
+    "towards": "richting naar",
+    "near": "bij",
+    "not": "niet",
+    "no": "geen",
+    "and": "en",
+    "a": "een",
+}
+
+_VISUAL = {
+    **{word: english for english, forms in _GROUPS.items() for word in forms.split()},
+    "komt binnen": "entering",
+    "loopt naar binnen": "walking inside",
+    "loopt naar buiten": "walking outside",
+    "gaat naar binnen": "entering",
+    "gaat naar buiten": "leaving",
+    "gaat weg": "leaving",
+    "loopt weg": "walking away",
+    "rijdt weg": "driving away",
+    "rijdt voorbij": "driving past",
+    "loopt voorbij": "walking past",
+    "komt aan": "arriving",
+    "komt dichterbij": "approaching",
+    "levert af": "dropping off",
+    "zet een pakket neer": "dropping off a package",
+    "voor de": "in front of the",
+    "de voordeur": "the front door",
+    "het hek": "the gate",
+    "de oprit": "the driveway",
+    "met pet": "wearing a cap",
+    "met een pet": "wearing a cap",
+}
+# Longest phrases win. Apostrophes and hyphens can be part of names or identifiers.
+_VISUAL_PATTERN = re.compile(
+    r"(?<![\w'’\-])(?:"
+    + "|".join(
+        re.escape(phrase).replace(r"\ ", r"\s+")
+        for phrase in sorted(_VISUAL, key=len, reverse=True)
+    )
+    + r")(?![\w'’\-])",
+    re.IGNORECASE,
+)
+_SHARED_WORDS = frozenset({"auto", "en", "kind", "man", "met", "wit"})
+_COMMAND = re.compile(
+    r"^(?:toon(?: mij)?|laat(?: me| mij)? zien|zoek(?: naar)?|vind)"
+    r"(?: (?:alle|de|een))?(?: (?:gebeurtenissen|beelden) (?:van|met))?(?:\s+|$)",
+    re.IGNORECASE,
+)
+
+_COLORS = "|".join(
+    form
+    for color in (
+        "red",
+        "white",
+        "black",
+        "blue",
+        "green",
+        "gray",
+        "yellow",
+        "brown",
+        "orange",
+        "purple",
+        "pink",
+    )
+    for form in _GROUPS[color].split()
+)
+_CLOTHING = r"(?:jas|regenjas|capuchontrui|hoed)"
+_WEARING = re.compile(
+    rf"\b(?:met|draagt|dragen)\s+(?:een\s+)?(?=(?:(?:{_COLORS})\s+)?{_CLOTHING}\b)", re.IGNORECASE
+)
+
+
+def strip_command(query: str) -> str:
+    return _COMMAND.sub("", query)
+
+
+def translate_visual(query: str) -> str:
+    query = _WEARING.sub("wearing a ", query)
+
+    def replace(match: re.Match[str]) -> str:
+        phrase = _phrase(match)
+        english = _VISUAL[phrase]
+        return match[0] if english == phrase or _english_homograph(match) else english
+
+    return _VISUAL_PATTERN.sub(replace, query)
+
+
+_NUMBERS = {
+    word: number
+    for number, word in enumerate(
+        "nul een twee drie vier vijf zes zeven acht negen tien elf twaalf dertien veertien "
+        "vijftien zestien zeventien achttien negentien twintig eenentwintig tweeëntwintig drieëntwintig".split()
+    )
+}
+_NUMBERS.update({"één": 1, "tweeentwintig": 22, "drieentwintig": 23})
+_WEEKDAYS = dict(
+    zip(
+        "maandag dinsdag woensdag donderdag vrijdag zaterdag zondag".split(),
+        "monday tuesday wednesday thursday friday saturday sunday".split(),
+        strict=True,
+    )
+)
+_MONTHS = dict(
+    zip(
+        "januari februari maart april mei juni juli augustus september oktober november december".split(),
+        "january february march april may june july august september october november december".split(),
+        strict=True,
+    )
+)
+_UNITS = {
+    "minuut": "minute",
+    "minuten": "minutes",
+    "uur": "hour",
+    "uren": "hours",
+    "dag": "day",
+    "dagen": "days",
+    "week": "week",
+    "weken": "weeks",
+    "maand": "month",
+    "maanden": "months",
+}
+_SPANS = {
+    "vandaag": "today",
+    "gisteren": "yesterday",
+    "eergisteren": "2 days ago",
+    "vannacht": "recent_overnight",
+    "afgelopen nacht": "last night",
+    "afgelopen weekend": "last weekend",
+    "vorig weekend": "last weekend",
+    "dit weekend": "this weekend",
+    "afgelopen week": "last week",
+    "vorige week": "last week",
+    "deze week": "this week",
+    "vanochtend": "this morning",
+    "vanmorgen": "this morning",
+    "vanmiddag": "this afternoon",
+    "vanavond": "this evening",
+    "gisterochtend": "yesterday morning",
+    "gistermiddag": "yesterday afternoon",
+    "gisteravond": "yesterday evening",
+    "ochtend": "morning",
+    "middag": "afternoon",
+    "avond": "evening",
+}
+_BOUNDS = {
+    "om": "at",
+    "rond": "around",
+    "vanaf": "since",
+    "na": "after",
+    "voor": "before",
+    "tot": "until",
+}
+
+
+def _alternatives(terms: Iterable[str]) -> str:
+    return "(?:" + "|".join(sorted(terms, key=len, reverse=True)) + ")"
+
+
+_QTY = rf"(?:half|[0-9]{{1,6}}|{_alternatives(_NUMBERS)})"
+_UNIT = _alternatives(_UNITS)
+_CLOCK = rf"(?:[01]?[0-9]|2[0-3])(?:[:.][0-5][0-9])?|{_alternatives(_NUMBERS)}"
+_CLOCK_RANGE = rf"(?:tussen|van) (?P<start>{_CLOCK})(?P<start_unit> uur)? (?:en|tot) (?P<end>{_CLOCK})(?P<unit> uur)?"
+_CLOCK_BOUND = rf"(?P<bound>{_alternatives(_BOUNDS)}) (?P<clock>{_CLOCK})(?P<clock_unit> uur)?"
+_DURATION = rf"(?:in de )?afgelopen (?:(?P<rolling>{_QTY}) )?(?P<rolling_unit>{_UNIT})|(?P<ago>{_QTY}) (?P<ago_unit>{_UNIT}) geleden"
+_DMY = (
+    r"(?:op )?(?P<day>[0-9]{1,2})(?P<sep>[-/])(?P<month>[0-9]{1,2})"
+    r"(?:(?P=sep)(?P<year>[0-9]{4}|[0-9]{2}))?"
+)
+_SLASH_DATE = re.compile(r"[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{2,4})?")
+_WEEKDAY = _alternatives(_WEEKDAYS)
+_MONTH = _alternatives(_MONTHS)
+_WEEKDAY_RANGE = (
+    rf"(?:(?:van|tussen) )?(?P<first>{_WEEKDAY}) (?:tot en met|tot|en) (?P<last>{_WEEKDAY})"
+)
+_DAY = rf"(?:(?P<modifier>op|afgelopen|vorige|deze) )?(?P<weekday>{_WEEKDAY})"
+_MONTH_DAY = (
+    rf"(?:op )?(?P<month_day>[0-9]{{1,2}}) (?P<month_name>{_MONTH})(?P<date_year> [0-9]{{4}})?"
+)
+_MONTH_SPAN = rf"(?P<prep>in|tijdens) (?P<span_month>{_MONTH})(?P<span_year> [0-9]{{4}})?"
+_NAMED_SPAN = rf"(?:op |in de )?(?P<span>{_alternatives(_SPANS)})(?P<part> ochtend| middag| avond)?"
+_TEMPORAL_PATTERN = re.compile(
+    r"(?<!\S)(?:"
+    + "|".join(
+        (
+            _CLOCK_RANGE,
+            _CLOCK_BOUND,
+            _WEEKDAY_RANGE,
+            _MONTH_DAY,
+            _MONTH_SPAN,
+            _DMY,
+            _NAMED_SPAN,
+            _DURATION,
+            _DAY,
+        )
+    )
+    + r")(?!\S)"
+)
+
+
+def _clock(value: str) -> str:
+    if ":" in value or "." in value:
+        return value.replace(".", ":")
+    return f"{_NUMBERS.get(value, value)}:00"
+
+
+def _quantity(value: str | None) -> str:
+    if value is None:
+        return ""
+    if value == "half":
+        return "half an "
+    return f"{_NUMBERS.get(value, value)} "
+
+
+def temporal_aliases(query: str) -> Iterator[tuple[int, int, str]]:
+    """Yield source spans and canonical temporal syntax over normalized whitespace tokens."""
+    for match in _TEMPORAL_PATTERN.finditer(query):
+        fields = match.groupdict()
+        if fields["start"]:
+            start, end = fields["start"], fields["end"]
+            if not (
+                fields["unit"]
+                or fields["start_unit"]
+                or any(re.search(r"[:.]", c) for c in (start, end))
+            ):
+                continue
+            alias = f"between {_clock(start)} and {_clock(end)}"
+        elif fields["bound"]:
+            clock = fields["clock"]
+            if not fields["clock_unit"] and ":" not in clock and "." not in clock:
+                continue
+            alias = f"{_BOUNDS[fields['bound']]} {_clock(clock)}"
+        elif fields["first"]:
+            alias = f"from {_WEEKDAYS[fields['first']]} to {_WEEKDAYS[fields['last']]}"
+        elif fields["month_name"]:
+            year = fields["date_year"] or ""
+            alias = f"on {fields['month_day']} {_MONTHS[fields['month_name']]}{year}"
+        elif fields["span_month"]:
+            year = fields["span_year"] or ""
+            alias = f"in {_MONTHS[fields['span_month']]}{year}"
+        elif fields["sep"]:
+            day, month, raw_year = int(fields["day"]), int(fields["month"]), fields["year"]
+            year = int(raw_year) if raw_year else 2000
+            if raw_year and len(raw_year) == 2:
+                year += 2000 if year < 70 else 1900
+            try:
+                day_anchor = date(year, month, day)
+            except ValueError:
+                # A bad DMY token must not be reinterpreted as a US-style slash date.
+                alias = "invalid_local_date"
+            else:
+                alias = (
+                    day_anchor.isoformat()
+                    if raw_year
+                    else f"{day} {calendar.month_name[month].lower()}"
+                )
+        elif fields["span"]:
+            alias = _SPANS[fields["span"]]
+            if fields["part"]:
+                alias += " " + _SPANS[fields["part"].strip()]
+        elif fields["rolling_unit"]:
+            alias = f"last {_quantity(fields['rolling'])}{_UNITS[fields['rolling_unit']]}"
+        elif fields["ago"]:
+            alias = f"{_quantity(fields['ago'])}{_UNITS[fields['ago_unit']]} ago"
+        else:
+            modifier = {
+                None: "",
+                "op": "on ",
+                "afgelopen": "last ",
+                "vorige": "last ",
+                "deze": "this ",
+            }
+            alias = modifier[fields["modifier"]] + _WEEKDAYS[fields["weekday"]]
+        yield match.start(), match.end(), alias
+
+
+def _phrase(match: re.Match[str]) -> str:
+    return " ".join(match[0].lower().split())
+
+
+_ENGLISH_CONTEXT = {
+    "rode": re.compile(r"\s+(?:a|an|the|home|away|on|his|her|their)\b", re.IGNORECASE),
+    "kind": re.compile(r"\s+(?:of|person|man|woman|child)\b", re.IGNORECASE),
+    "en": re.compile(r"\s+route\b", re.IGNORECASE),
+}
+
+
+def _english_homograph(match: re.Match[str]) -> bool:
+    context = _ENGLISH_CONTEXT.get(_phrase(match))
+    return context is not None and context.match(match.string, match.end()) is not None
+
+
+def detect(query: str) -> bool:
+    if _COMMAND.match(query):
+        return True
+    normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in query.split())
+    for start, end, alias in temporal_aliases(normalized):
+        source = normalized[start:end]
+        if alias != source and not _SLASH_DATE.fullmatch(source):
+            return True
+    return any(
+        _phrase(match) not in _SHARED_WORDS and not _english_homograph(match)
+        for match in _VISUAL_PATTERN.finditer(query)
+    )

@@ -14,9 +14,10 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .config import Config
+from .config import Config, SearchConfig
 from .control import DeviceStateStore
 from .embedder import Embedder
+from .languages import select_language, translate_dictionary
 from .ram_tags import RamTagVocabulary
 from .semantic_search import SemanticTagIndex
 from .temporal import parse_time_window
@@ -45,6 +46,7 @@ class SearchService:
         semantic_index: SemanticTagIndex | None = None,
     ) -> None:
         self.config = config
+        self.search_config = getattr(config, "search", None) or SearchConfig()
         self.store = store
         self.embedder = embedder
         self.vocab = vocab
@@ -206,15 +208,25 @@ class SearchService:
             raise ValueError("Empty querySentence")
 
         t0 = time.monotonic()
-        time_filters = parse_time_window(query, int(time.time() * 1000), self.store.timezone)
+        vehicles = getattr(self.config, "vehicles", None) or {}
+        nicknames = tuple(sorted(vehicles.values(), key=len, reverse=True))
+        language = select_language(
+            query, self.search_config.language, self.search_config.auto_default_language, nicknames
+        )
+        time_filters = parse_time_window(
+            query, int(time.time() * 1000), self.store.timezone,
+            language=language, protected_names=nicknames,
+        )
         visual = time_filters.pop("visualQuery")
+        translation = self.search_config.translation
+        if language is not None and visual and translation.enabled and translation.backend == "dictionary":
+            visual = translate_dictionary(visual, language, nicknames)
 
         # Resolve configured household vehicle nicknames before semantic tag extraction so a
         # nickname like "Blueberry" maps to vehicle tags instead of fruit tags.
         remaining = visual.replace("’", "'")
         nickname_tags: list[dict[str, Any]] = []
-        vehicles = getattr(self.config, "vehicles", None) or {}
-        for nickname in sorted(vehicles.values(), key=len, reverse=True):
+        for nickname in nicknames:
             name = str(nickname).replace("’", "'").strip()
             if not name:
                 continue
@@ -229,7 +241,7 @@ class SearchService:
 
         analysis = await self.semantic_index.analyze_query(
             remaining,
-            embed_query=visual or query,
+            embed_query=visual if language is not None else (visual or query),
         )
         key_tags = nickname_tags + analysis.key_tags
         object_types = list(analysis.object_types)

@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
+from .languages import LANGUAGE_CODES
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -143,6 +144,19 @@ class EmbeddingsConfig:
     retroactive_batch_delay_ms: int = 0
     reverification: bool = True
     max_objects_per_event: int = 8
+
+
+@dataclass
+class SearchTranslationConfig:
+    enabled: bool = False
+    backend: str = "dictionary"
+
+
+@dataclass
+class SearchConfig:
+    language: str = "en"
+    auto_default_language: str = "en"
+    translation: SearchTranslationConfig = field(default_factory=SearchTranslationConfig)
 
 
 @dataclass
@@ -340,6 +354,7 @@ class Config:
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
+    search: SearchConfig = field(default_factory=SearchConfig)
 
     def resolve_defaults(self) -> Config:
         self.state_dir = Path(self.state_dir).expanduser().resolve()
@@ -371,6 +386,7 @@ class Config:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_acceleration()
         self.validate_vision()
+        self.validate_search()
         self.validate_resource_tuning()
         self.validate_stt()
         self.validate_lpr()
@@ -594,6 +610,26 @@ class Config:
         if acc.gpu_loss_window_minutes < 1:
             raise ValueError("acceleration.gpu_loss_window_minutes must be >= 1")
 
+    def validate_search(self) -> None:
+        search = self.search
+        for key, allowed in (
+            ("language", LANGUAGE_CODES | {"auto"}),
+            ("auto_default_language", LANGUAGE_CODES),
+        ):
+            value = getattr(search, key)
+            if not isinstance(value, str) or value.strip().lower() not in allowed:
+                raise ValueError(f"search.{key} must be one of {', '.join(sorted(allowed))}")
+            setattr(search, key, value.strip().lower())
+
+        translation = search.translation
+        if not isinstance(translation.enabled, bool):
+            raise ValueError("search.translation.enabled must be a boolean")
+        if not isinstance(translation.backend, str):
+            raise ValueError("search.translation.backend must be 'none' or 'dictionary'")
+        translation.backend = translation.backend.strip().lower()
+        if translation.backend not in {"none", "dictionary"}:
+            raise ValueError("search.translation.backend must be 'none' or 'dictionary'")
+
     def validate_vision(self) -> None:
         """Normalize and validate vision.* layout and cross-camera settings."""
         from .vlm import normalize_frame_layout
@@ -620,6 +656,12 @@ class Config:
 
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _search_env_bool(value: str) -> bool:
+    if value.strip().lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+        raise ValueError("search translation environment settings must be boolean")
+    return _as_bool(value)
 
 
 def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
@@ -662,6 +704,8 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 setattr(obj, key, Path(value))
             elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
                 _merge_dict(current, value)
+            elif isinstance(current, SearchConfig | SearchTranslationConfig):
+                raise ValueError(f"search configuration section {key!r} must be a mapping")
             else:
                 setattr(obj, key, value)
 
@@ -772,6 +816,10 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ),
         ("ACCEL_FFMPEG_HWACCEL", cfg.acceleration, "ffmpeg_hwaccel", str),
         ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
+        ("SEARCH_LANGUAGE", cfg.search, "language", str),
+        ("SEARCH_AUTO_DEFAULT_LANGUAGE", cfg.search, "auto_default_language", str),
+        ("SEARCH_TRANSLATION_ENABLED", cfg.search.translation, "enabled", _search_env_bool),
+        ("SEARCH_TRANSLATION_BACKEND", cfg.search.translation, "backend", str),
         ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),
         ("EMBEDDINGS_BACKEND", cfg.embeddings, "backend", str),
         ("EMBEDDINGS_MODEL_DIR", cfg.embeddings, "model_dir", str),
