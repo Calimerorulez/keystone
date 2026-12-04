@@ -14,7 +14,13 @@ from aiohttp.test_utils import make_mocked_request
 
 from keystone import aiport_detector, embedder
 from keystone.aiport import AiPortService
-from keystone.auth import AuthRateLimiter, is_controller_peer, sha512_crypt, verify_sha512_crypt
+from keystone.auth import (
+    AuthRateLimiter,
+    is_controller_peer,
+    matches_controller_hosts,
+    sha512_crypt,
+    verify_sha512_crypt,
+)
 from keystone.config import Config
 from keystone.control import CommandError, ControlService, DeviceStateStore
 
@@ -49,6 +55,26 @@ def test_controller_peer_normalization():
     assert is_controller_peer(None, "192.168.1.1") is False
 
 
+def test_matches_controller_hosts_normalization_and_validation(monkeypatch):
+    monkeypatch.setattr(
+        "keystone.auth.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, "", ("192.0.2.1", 0))],
+    )
+    assert matches_controller_hosts(["192.0.2.1:7442"], "192.0.2.1", 7442) is True
+    assert matches_controller_hosts(["wss://192.0.2.1:7442"], "192.0.2.1", 7442) is True
+    assert matches_controller_hosts(["192.0.2.1"], "192.0.2.1", 7442) is True
+    assert matches_controller_hosts(["[fd00::1]:7442"], "fd00:0::1", 7442) is True
+    assert matches_controller_hosts(["fd00::1"], "[fd00:0::1]", 7442) is True
+    assert matches_controller_hosts(["192.0.2.1:7442"], "protect.example.invalid", 7442) is True
+    assert matches_controller_hosts(["192.0.2.99:7442"], "192.0.2.1", 7442) is False
+    # Malformed ports, wrong schemes, paths, credentials, and wrong ports are rejected safely
+    assert matches_controller_hosts(["192.0.2.1:badport"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["http://192.0.2.1:7442"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["192.0.2.1:7442/extra"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["user@192.0.2.1:7442"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["192.0.2.1:9999"], "192.0.2.1", 7442) is False
+
+
 async def test_control_rotates_password_even_if_pg_sync_fails_and_uses_pgpassword(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -60,7 +86,7 @@ async def test_control_rotates_password_even_if_pg_sync_fails_and_uses_pgpasswor
     cfg.resolve_defaults()
 
     # Password must go into PGPASSWORD env, never on psql argv
-    cmd, env = ControlService._build_psql_command(cfg.device.postgres_admin_url)
+    cmd, env = ControlService._build_psql_command(cfg.device.postgres_admin_url, "psql")
     assert all("s3cr" not in arg for arg in cmd)
     assert cmd[:2] == ["psql", "postgresql://postgres@127.0.0.1:5432/postgres"]
     assert env is not None and env["PGPASSWORD"] == "s3cr@t!"
@@ -315,7 +341,7 @@ def test_docker_postgres_init_scripts_are_hardened(tmp_path: Path):
     )
     assert "SUPERUSER" not in sql_body.upper()
     assert "'ubnt'" not in sql_body
-    assert 'CREATE ROLE "unifi-protect" WITH LOGIN;' in sql_body
+    assert 'CREATE ROLE "unifi-protect" WITH LOGIN' in sql_body
 
     ssl_script = repo_root / "docker" / "init-protect-ssl.sh"
     assert os.access(ssl_script, os.X_OK)

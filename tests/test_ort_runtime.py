@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import sys
+import threading
+import time
 import types
 from io import BytesIO
 from pathlib import Path
@@ -16,6 +18,7 @@ import pytest
 from PIL import Image
 
 import keystone.aiport as aiport_mod
+import keystone.ort_runtime as ort_runtime
 from keystone.aiport import (
     AiPortService,
     PairedCameraState,
@@ -34,17 +37,23 @@ from keystone.config import (
     SttConfig,
     load_config,
 )
+from keystone.coreai_clip import COREAI_PROVIDER
 from keystone.embedder import CLIP_DIM, ClipOnnxEmbedder, clip_model_files
 from keystone.enhancer import GFPGAN_SIZE, FaceEnhancer
 from keystone.face import DETECTOR_MODELS, RECOGNIZER_MODELS, FaceRecognizer
 from keystone.lpr import PLATE_DETECTORS, PLATE_OCR_MODELS, LicensePlateRecognizer
 from keystone.ort_runtime import (
+    COREML_EP,
     CPU_EP,
+    CUDA_EP,
+    MIGRAPHX_EP,
     OPENVINO_EP,
     build_openvino_provider_options,
+    coreml_available,
     create_onnx_session,
     extract_openvino_device,
     openvino_available,
+    probe_videotoolbox,
 )
 from keystone.stt import WhisperOnnxTranscriber, whisper_model_files
 
@@ -56,14 +65,14 @@ class _FakeOrtEnv:
         self,
         *,
         available_providers: list[str] | None = None,
-        fail_openvino: bool = False,
+        fail_provider: str | None = None,
         silent_cpu_fallback: bool = False,
         session_factory: Any = None,
     ) -> None:
         self.available_providers = list(
             available_providers if available_providers is not None else [OPENVINO_EP, CPU_EP]
         )
-        self.fail_openvino = fail_openvino
+        self.fail_provider = fail_provider
         self.silent_cpu_fallback = silent_cpu_fallback
         self.session_factory = session_factory
         self.calls: list[dict[str, Any]] = []
@@ -95,8 +104,8 @@ class _FakeOrtEnv:
                         "provider_options": provider_options,
                     }
                 )
-                if env.fail_openvino and providers and OPENVINO_EP in providers:
-                    raise RuntimeError("OpenVINO GPU compile failed")
+                if providers and env.fail_provider in providers:
+                    raise RuntimeError(f"{env.fail_provider} compile failed")
                 self.path = path
                 self._requested_providers = list(providers or [CPU_EP])
                 self._delegate = env.session_factory(path) if env.session_factory else None
@@ -111,6 +120,9 @@ class _FakeOrtEnv:
                     return self._delegate.get_inputs()
                 return [types.SimpleNamespace(name="input", shape=[1, 3, 224, 224])]
 
+            def disable_fallback(self) -> None:
+                env.calls[-1]["fallbackDisabled"] = True
+
             def get_outputs(self) -> list[Any]:
                 if self._delegate is not None:
                     return self._delegate.get_outputs()
@@ -122,6 +134,7 @@ class _FakeOrtEnv:
                 return [np.zeros((1, 10), dtype=np.float32)]
 
         self.module = types.SimpleNamespace(
+            __version__="test",
             GraphOptimizationLevel=GraphOptimizationLevel,
             SessionOptions=SessionOptions,
             InferenceSession=InferenceSession,
@@ -481,7 +494,7 @@ def test_create_onnx_session_openvino_failure_falls_back_to_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     env = _install_fake_ort(
-        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], fail_openvino=True
+        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], fail_provider=OPENVINO_EP
     )
     accel = AccelerationConfig(
         provider="openvino",
@@ -529,8 +542,16 @@ def test_create_onnx_session_silent_cpu_fallback_label(
 # ---------------------------------------------------------------------------
 
 
-async def test_clip_embedder_openvino_status_and_unload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("mode", "ep", "expected"),
+    [
+        ("auto", OPENVINO_EP, "OpenVINOExecutionProvider(AUTO:GPU,CPU)"),
+        ("cuda", CUDA_EP, CUDA_EP),
+        ("migraphx", MIGRAPHX_EP, MIGRAPHX_EP),
+    ],
+)
+async def test_clip_embedder_provider_status_and_unload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, ep: str, expected: str
 ):
     class _FakeTok:
         @classmethod
@@ -545,6 +566,8 @@ async def test_clip_embedder_openvino_status_and_unload(
 
         def encode(self, _text: str) -> Any:
             return types.SimpleNamespace(ids=[1, 2, 3])
+
+    vision_batches: list[int] = []
 
     def _clip_delegate(path: str) -> Any:
         is_text = Path(path).name.startswith("text_model")
@@ -562,13 +585,14 @@ async def test_clip_embedder_openvino_status_and_unload(
                     vec = np.ones((1, CLIP_DIM), dtype=np.float32)
                     return [vec]
                 n = feeds["pixel_values"].shape[0]
+                vision_batches.append(n)
                 return [np.ones((n, CLIP_DIM), dtype=np.float32)]
 
         return _Del()
 
     _install_fake_ort(
         monkeypatch,
-        available_providers=[OPENVINO_EP, CPU_EP],
+        available_providers=[ep, CPU_EP],
         session_factory=_clip_delegate,
     )
     monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=_FakeTok))
@@ -580,7 +604,7 @@ async def test_clip_embedder_openvino_status_and_unload(
         p.write_bytes(b"stub")
 
     accel = AccelerationConfig(
-        provider="auto",
+        provider=mode,
         openvino_device="AUTO:GPU,CPU",
         openvino_cache_dir=str(tmp_path / "ov"),
     )
@@ -590,18 +614,24 @@ async def test_clip_embedder_openvino_status_and_unload(
     )
     await emb.prepare()
     st = emb.status()
-    assert st["provider"] == "OpenVINOExecutionProvider(AUTO:GPU,CPU)"
-    assert st["openvinoDevice"] == "AUTO:GPU,CPU"
+    assert st["provider"] == expected
+    assert st["openvinoDevice"] == ("AUTO:GPU,CPU" if ep == OPENVINO_EP else None)
     assert st["textProvider"] == "unloaded"
 
+    vision_batches.clear()
+    assert len(await emb.embed_images_batch([_make_jpeg()] * 3)) == 3
+    # MIGraphX compiles a program per input shape, so it embeds one image at a time
+    assert vision_batches == ([1, 1, 1] if ep == MIGRAPHX_EP else [3])
+
     await emb.embed_text("red car")
-    assert emb.status()["textProvider"] == "OpenVINOExecutionProvider(AUTO:GPU,CPU)"
+    # Text inputs vary in length, so the text encoder stays off MIGraphX
+    assert emb.status()["textProvider"] == (CPU_EP if ep == MIGRAPHX_EP else expected)
     await emb.close()
     assert emb.status()["provider"] == "unloaded"
     assert emb.status()["openvinoDevice"] is None
 
 
-async def test_yolox_and_stt_and_subsystems_wiring(
+async def test_yolox_and_stt_wiring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     # 1. YOLOX uses OpenVINO when available
@@ -621,6 +651,17 @@ async def test_yolox_and_stt_and_subsystems_wiring(
     await det.prepare()
     assert det.active_provider == "OpenVINOExecutionProvider(GPU)"
     assert env.calls[-1]["providers"] == [OPENVINO_EP, CPU_EP]
+
+    env.available_providers = [MIGRAPHX_EP, CPU_EP]
+    det = YoloxDetector(
+        model_dir=yolox_dir,
+        variant="yolox_tiny",
+        auto_download=False,
+        acceleration=AccelerationConfig(provider="migraphx"),
+    )
+    await det.prepare()
+    assert det.active_provider == MIGRAPHX_EP
+    assert env.calls[-1]["providers"] == [MIGRAPHX_EP, CPU_EP]
 
     # 2. Whisper STT uses OpenVINO on static encoder, CPU-only on dynamic KV-cache decoder
     class _FakeWhisperTok:
@@ -687,7 +728,22 @@ async def test_yolox_and_stt_and_subsystems_wiring(
     assert stt_env.calls[0]["providers"] == [OPENVINO_EP, CPU_EP]
     assert stt_env.calls[1]["providers"] == [CPU_EP]
 
-    # 3. FaceRecognizer & FaceEnhancer & LPR status report active providers
+
+@pytest.mark.parametrize(
+    ("mode", "ep", "expected"),
+    [
+        ("auto", OPENVINO_EP, "OpenVINOExecutionProvider(GPU)"),
+        ("cuda", CUDA_EP, CUDA_EP),
+        ("migraphx", MIGRAPHX_EP, MIGRAPHX_EP),
+    ],
+)
+async def test_face_enhancer_and_lpr_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, ep: str, expected: str
+):
+    accel = AccelerationConfig(
+        provider=mode, openvino_device="GPU", openvino_cache_dir=str(tmp_path / "ov")
+    )
+
     def _face_delegate(path: str) -> Any:
         is_det = "det_" in Path(path).name
 
@@ -707,7 +763,7 @@ async def test_yolox_and_stt_and_subsystems_wiring(
         return _Del()
 
     _install_fake_ort(
-        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], session_factory=_face_delegate
+        monkeypatch, available_providers=[ep, CPU_EP], session_factory=_face_delegate
     )
     monkeypatch.setattr(
         "keystone.face.ensure_face_model",
@@ -724,8 +780,8 @@ async def test_yolox_and_stt_and_subsystems_wiring(
         acceleration=accel,
     )
     await face_rec.prepare()
-    assert face_rec.status()["detectorProvider"] == "OpenVINOExecutionProvider(GPU)"
-    assert face_rec.status()["recognizerProvider"] == "OpenVINOExecutionProvider(GPU)"
+    assert face_rec.status()["detectorProvider"] == expected
+    assert face_rec.status()["recognizerProvider"] == expected
 
     # FaceEnhancer
     def _enh_delegate(_path: str) -> Any:
@@ -739,7 +795,7 @@ async def test_yolox_and_stt_and_subsystems_wiring(
         return _Del()
 
     _install_fake_ort(
-        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], session_factory=_enh_delegate
+        monkeypatch, available_providers=[ep, CPU_EP], session_factory=_enh_delegate
     )
     monkeypatch.setattr(
         "keystone.enhancer.ensure_enhance_model",
@@ -750,12 +806,12 @@ async def test_yolox_and_stt_and_subsystems_wiring(
         acceleration=accel,
     )
     await enh.prepare()
-    assert enh.status()["provider"] == "OpenVINOExecutionProvider(GPU)"
+    assert enh.status()["provider"] == expected
     enh.unload()
     assert enh.status()["provider"] == "unloaded"
 
     # LicensePlateRecognizer
-    _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    _install_fake_ort(monkeypatch, available_providers=[ep, CPU_EP])
     det_spec = PLATE_DETECTORS["yolox_tiny"]
     ocr_spec = PLATE_OCR_MODELS["cct_s_v2"]
     monkeypatch.setattr(
@@ -771,8 +827,9 @@ async def test_yolox_and_stt_and_subsystems_wiring(
         acceleration=accel,
     )
     await lpr.prepare()
-    assert lpr.status()["detectorProvider"] == "OpenVINOExecutionProvider(GPU)"
-    assert lpr.status()["ocrProvider"] == "OpenVINOExecutionProvider(GPU)"
+    assert lpr.status()["detectorProvider"] == expected
+    # OCR batches a varying number of plates, so it stays off MIGraphX
+    assert lpr.status()["ocrProvider"] == (CPU_EP if ep == MIGRAPHX_EP else expected)
 
 
 def test_runtime_status_includes_acceleration_report(
@@ -798,6 +855,10 @@ def test_runtime_status_includes_acceleration_report(
     assert acc["cacheDir"] == str(tmp_path.resolve() / "ov_cache")
     assert acc["precision"] == "FP16"
     assert acc["gpuLargeAllocations"] is True
+    assert acc["coremlAvailable"] is False
+    assert acc["coremlComputeUnits"] == "CPUAndNeuralEngine"
+    assert acc["coremlModelFormat"] == "MLProgram"
+    assert acc["coremlCacheDir"] == str(tmp_path.resolve() / "coreml_cache")
     assert acc["ffmpegHwaccel"] == "auto"
     assert acc["ffmpegDevice"] == "/dev/dri/renderD128"
     assert set(acc["activeProviders"]) >= {
@@ -859,6 +920,24 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
     assert "scale_vaapi" not in sw_vf
     assert "scale=w='trunc(min(iw,960)/2)*2':h=-2" in sw_vf
 
+    vt = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        hwaccel_backend="videotoolbox",
+    )
+    vt_i = vt.index("-i")
+    assert vt[vt_i - 4 : vt_i] == [
+        "-hwaccel",
+        "videotoolbox",
+        "-hwaccel_output_format",
+        "videotoolbox_vld",
+    ]
+    assert vt[vt.index("-vf") + 1] == (
+        "fps=1.0,hwdownload,format=nv12,scale=w='trunc(min(iw,960)/2)*2':h=-2"
+    )
+
 
 class _FakeDetector:
     active_provider = "CPUExecutionProvider"
@@ -918,6 +997,7 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     cfg.acceleration.ffmpeg_device = "/dev/dri/renderD128"
     cfg.resolve_defaults()
 
+    monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
     monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda dev: dev == "/dev/dri/renderD128")
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_VAAPI", stream_url="rtsp://127.0.0.1/s1")
@@ -946,8 +1026,8 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     assert "scale_vaapi" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
     assert "-hwaccel" not in captured_cmds[1]
     assert "scale_vaapi" not in captured_cmds[1][captured_cmds[1].index("-vf") + 1]
-    assert cam.vaapi_disabled is True
-    assert cam.vaapi_active is False
+    assert cam.hwaccel_disabled is True
+    assert cam.hwaccel_backend is None
     assert "disabling VA-API" in caplog.text
 
 
@@ -960,10 +1040,11 @@ async def test_aiport_vaapi_stays_disabled_when_probe_false(
     cfg.acceleration.ffmpeg_hwaccel = "auto"
     cfg.resolve_defaults()
 
+    monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
     monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda _dev: False)
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_NO_DRI", stream_url="rtsp://127.0.0.1/s1")
-    assert svc._should_use_vaapi(cam) is False
+    assert await svc._analyzer_hwaccel(cam) is None
 
 
 async def test_aiport_vaapi_preserved_after_successful_frames(
@@ -1000,7 +1081,7 @@ async def test_aiport_vaapi_preserved_after_successful_frames(
     assert len(captured_cmds) == 2
     assert "-hwaccel" in captured_cmds[0]
     assert "-hwaccel" in captured_cmds[1]
-    assert cam.vaapi_disabled is False
+    assert cam.hwaccel_disabled is False
     assert cam.frames_analyzed == 1
 
 
@@ -1035,12 +1116,13 @@ async def test_aiport_vaapi_exception_with_zero_frames_falls_back(
     assert len(captured_cmds) == 2
     assert "-hwaccel" in captured_cmds[0]
     assert "-hwaccel" not in captured_cmds[1]
-    assert cam.vaapi_disabled is True
+    assert cam.hwaccel_disabled is True
     assert "disabling VA-API" in caplog.text
 
 
-def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("provider", [OPENVINO_EP, COREML_EP])
+def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, provider: str
 ) -> None:
     import numpy as np
 
@@ -1068,13 +1150,15 @@ def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(
         threads: int = 1,
         acceleration: Any = None,
         allow_openvino: bool = True,
+        allow_cuda: bool = False,
+        allow_migraphx: bool = False,
         label: str = "",
-    ) -> tuple[_FakeSess, str]:
+    ) -> tuple[ort_runtime.GuardedSession, str]:
         calls.append((label, allow_openvino))
         in_name = "pixel_values" if "vision" in label else "input_ids"
-        if allow_openvino:
-            return _FakeSess(in_name, finite=False), "OpenVINOExecutionProvider(GPU)"
-        return _FakeSess(in_name, finite=True), "CPUExecutionProvider"
+        active = provider if allow_openvino else CPU_EP
+        session = _FakeSess(in_name, finite=not allow_openvino)
+        return ort_runtime.guard_session(session, label=label, provider=active), active
 
     class _FakeTokenizer:
         def no_padding(self) -> None:
@@ -1117,3 +1201,313 @@ def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(
     assert emb.text_active_provider == "CPUExecutionProvider"
     assert emb._openvino_device is None
     assert "produced non-finite output" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "mode", "allowed", "expected"),
+    [
+        ("darwin", "arm64", "auto", True, COREML_EP),
+        ("darwin", "x86_64", "auto", True, CPU_EP),
+        ("darwin", "arm64", "coreml", True, COREML_EP),
+        ("darwin", "arm64", "coreml", False, CPU_EP),
+        ("darwin", "arm64", "cpu", True, CPU_EP),
+        ("linux", "arm64", "coreml", True, CPU_EP),
+    ],
+)
+def test_coreml_provider_selection(monkeypatch, system, machine, mode, allowed, expected):
+    env = _FakeOrtEnv(available_providers=[COREML_EP, CPU_EP])
+    monkeypatch.setitem(sys.modules, "onnxruntime", env.module)
+    monkeypatch.setattr(ort_runtime.sys, "platform", system)
+    monkeypatch.setattr(ort_runtime.platform, "machine", lambda: machine)
+    session, provider = create_onnx_session(
+        "model.onnx", acceleration=AccelerationConfig(provider=mode), allow_coreml=allowed
+    )
+    assert provider == expected
+    assert coreml_available() is (system == "darwin")
+    assert session.get_providers()[0] == expected
+    assert bool(env.calls[0].get("fallbackDisabled")) is (expected == COREML_EP)
+
+
+def test_cuda_selection_and_provider_options(monkeypatch):
+    env = _install_fake_ort(monkeypatch, available_providers=[CUDA_EP, CPU_EP])
+    monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "cuda")
+    monkeypatch.setenv("KEYSTONE_ACCEL_CPU_MODELS", "clip:text")
+    acc = load_config().acceleration
+
+    session, provider = create_onnx_session(
+        "vision.onnx", acceleration=acc, allow_cuda=True, label="clip:vision"
+    )
+    assert provider == CUDA_EP
+    assert session.get_providers() == [CUDA_EP, CPU_EP]
+    call = env.calls[-1]
+    assert call["providers"] == [CUDA_EP, CPU_EP]
+    assert call["provider_options"] == [
+        {
+            "arena_extend_strategy": "kSameAsRequested",
+            "cudnn_conv_algo_search": "HEURISTIC",
+            "cudnn_conv_use_max_workspace": "0",
+        },
+        {},
+    ]
+    assert call["fallbackDisabled"] is True
+
+    _, override = create_onnx_session(
+        "text.onnx", acceleration=acc, allow_cuda=True, label="clip:text"
+    )
+    _, default = create_onnx_session("decoder.onnx", acceleration=acc)
+    assert override == default == CPU_EP
+    for mode in ("auto", "cpu"):
+        _, provider = create_onnx_session(
+            "vision.onnx", acceleration=AccelerationConfig(provider=mode), allow_cuda=True
+        )
+        assert provider == CPU_EP
+    assert all(call["providers"] == [CPU_EP] for call in env.calls[1:])
+
+
+def test_migraphx_selection_options_and_cache(monkeypatch, tmp_path):
+    env = _install_fake_ort(monkeypatch, available_providers=[MIGRAPHX_EP, CPU_EP])
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "migraphx")
+    acc = load_config().acceleration
+    assert acc.migraphx_precision == "FP32"
+    assert acc.migraphx_cache_dir == str(tmp_path.resolve() / "migraphx_cache")
+
+    session, provider = create_onnx_session(
+        "vision.onnx", acceleration=acc, allow_migraphx=True, label="clip:vision"
+    )
+    assert provider == MIGRAPHX_EP
+    assert session.get_providers() == [MIGRAPHX_EP, CPU_EP]
+    call = env.calls[-1]
+    assert call["providers"] == [MIGRAPHX_EP, CPU_EP]
+    fp32_cache = tmp_path.resolve() / "migraphx_cache" / "fp32"
+    assert call["provider_options"] == [
+        {"migraphx_fp16_enable": "0", "migraphx_model_cache_dir": str(fp32_cache)},
+        {},
+    ]
+    assert call["fallbackDisabled"] is True
+    assert fp32_cache.is_dir()
+
+    # Compiled programs don't record their precision, so each one gets its own cache.
+    monkeypatch.setenv("KEYSTONE_ACCEL_MIGRAPHX_PRECISION", "fp16")
+    monkeypatch.setenv("KEYSTONE_ACCEL_MIGRAPHX_CACHE_DIR", str(tmp_path / "override"))
+    acc = load_config().acceleration
+    assert acc.migraphx_precision == "FP16"
+    create_onnx_session("vision.onnx", acceleration=acc, allow_migraphx=True)
+    assert env.calls[-1]["provider_options"][0] == {
+        "migraphx_fp16_enable": "1",
+        "migraphx_model_cache_dir": str(tmp_path.resolve() / "override" / "fp16"),
+    }
+
+    # Opt-in per model, and only when selected explicitly
+    _, default = create_onnx_session("decoder.onnx", acceleration=acc)
+    assert default == CPU_EP
+    for mode in ("auto", "cpu", "cuda"):
+        _, provider = create_onnx_session(
+            "vision.onnx", acceleration=AccelerationConfig(provider=mode), allow_migraphx=True
+        )
+        assert provider == CPU_EP
+
+
+def test_migraphx_runs_on_one_session_never_overlap(monkeypatch):
+    running: dict[str, int] = {}
+    overlaps: dict[str, int] = {}
+    guard = threading.Lock()
+
+    def factory(path):
+        running[path] = overlaps[path] = 0
+
+        def run(_outputs, _feeds):
+            with guard:
+                running[path] += 1
+                overlaps[path] += running[path] > 1
+            time.sleep(0.005)
+            with guard:
+                running[path] -= 1
+            return [np.zeros((1, 4), dtype=np.float32)]
+
+        return types.SimpleNamespace(run=run)
+
+    _install_fake_ort(monkeypatch, available_providers=[MIGRAPHX_EP, CPU_EP], session_factory=factory)
+    acc = AccelerationConfig(provider="migraphx")
+    sessions = [
+        create_onnx_session(f"{name}.onnx", acceleration=acc, allow_migraphx=True)[0]
+        for name in ("a", "b")
+    ]
+    threads = [
+        threading.Thread(target=lambda s=s: [s.run(None, {}) for _ in range(5)])
+        for s in sessions
+        for _ in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert overlaps == {"a.onnx": 0, "b.onnx": 0}
+    assert all(s.runs == 10 and s.provider == MIGRAPHX_EP for s in sessions)
+
+
+def test_coreml_cache_and_configuration(monkeypatch, tmp_path):
+    env = _FakeOrtEnv(available_providers=[COREML_EP, CPU_EP])
+    monkeypatch.setitem(sys.modules, "onnxruntime", env.module)
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "coreml")
+    monkeypatch.setenv("KEYSTONE_ACCEL_COREML_COMPUTE_UNITS", "cpuandgpu")
+    monkeypatch.setenv("KEYSTONE_ACCEL_COREML_MODEL_FORMAT", "neuralnetwork")
+    cfg = load_config()
+    acc = cfg.acceleration
+    assert acc.coreml_cache_dir == str(tmp_path.resolve() / "coreml_cache")
+    monkeypatch.setenv("KEYSTONE_ACCEL_COREML_CACHE_DIR", str(tmp_path / "override"))
+    cfg = load_config()
+    acc = cfg.acceleration
+
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"weights")
+    for _ in range(2):
+        create_onnx_session(model, acceleration=acc, allow_coreml=True)
+    first = env.calls[0]["provider_options"][0]
+    assert first == env.calls[1]["provider_options"][0]
+    assert first["MLComputeUnits"] == "CPUAndGPU"
+    assert first["ModelFormat"] == "NeuralNetwork"
+    cache = Path(first["ModelCacheDirectory"])
+    assert cache.parent == tmp_path.resolve() / "override"
+    assert cache.is_dir()
+    model.write_bytes(b"new weights")
+    create_onnx_session(model, acceleration=acc, allow_coreml=True)
+    assert env.calls[-1]["provider_options"][0]["ModelCacheDirectory"] != str(cache)
+
+
+@pytest.mark.parametrize(
+    "setting", ["COREML_COMPUTE_UNITS", "COREML_MODEL_FORMAT", "MIGRAPHX_PRECISION"]
+)
+def test_invalid_coreml_configuration(monkeypatch, setting):
+    monkeypatch.setenv(f"KEYSTONE_ACCEL_{setting}", "bogus")
+    with pytest.raises(ValueError, match=setting.lower()):
+        load_config()
+
+
+def test_cpu_model_override_does_not_disable_other_coreml_models(monkeypatch):
+    _install_fake_ort(monkeypatch, available_providers=[COREML_EP, CPU_EP])
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
+    monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "coreml")
+    monkeypatch.setenv("KEYSTONE_ACCEL_CPU_MODELS", "face:w600k_r50 , aiport:yolox_tiny")
+    acc = load_config().acceleration
+    for model, expected in [("face:w600k_r50", CPU_EP), ("face:scrfd_2.5g", COREML_EP)]:
+        _, provider = create_onnx_session("model.onnx", acceleration=acc, allow_coreml=True, label=model)
+        assert provider == expected
+
+
+@pytest.mark.parametrize("mode", ["coreai", "cpu", "startup_failure", "runtime_failure"])
+async def test_clip_coreai_opt_in_and_cpu_fallback(monkeypatch, tmp_path, mode):
+    class Cpu:
+        def run(self, _outputs, inputs):
+            return [np.ones((len(next(iter(inputs.values()))), CLIP_DIM), dtype=np.float32)]
+
+    class CoreAI:
+        def __init__(self, model, python):
+            assert mode != "cpu"
+            assert model == tmp_path / "image_encoder.aimodel"
+            assert python == "/opt/coreai/bin/python"
+            if mode == "startup_failure":
+                raise FileNotFoundError(model)
+
+        def run(self, _outputs, inputs):
+            if mode == "runtime_failure":
+                raise EOFError("Core AI worker exited")
+            return [np.eye(len(inputs["pixel_values"]), CLIP_DIM, dtype=np.float32)]
+
+        def close(self):
+            pass
+
+    env = _install_fake_ort(monkeypatch, available_providers=[CPU_EP], session_factory=lambda _: Cpu())
+    monkeypatch.setattr("keystone.embedder.CoreAIVisionSession", CoreAI)
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(
+            model_dir=str(tmp_path),
+            coreai_vision_model=str(tmp_path / "image_encoder.aimodel"),
+            coreai_python="/opt/coreai/bin/python",
+        ),
+        acceleration=AccelerationConfig(provider="cpu" if mode == "cpu" else "auto"),
+    )
+    emb._vision_sess = emb._load_vision_session()
+    emb._ready = True
+    initial = COREAI_PROVIDER if mode in {"coreai", "runtime_failure"} else CPU_EP
+    assert emb.active_provider == initial
+    try:
+        vectors = await emb.embed_images_batch([_make_jpeg(), b"invalid JPEG", _make_jpeg()])
+        assert vectors[1] is None
+        assert len(vectors[0]) == len(vectors[2]) == CLIP_DIM
+        assert emb.status()["provider"] == (COREAI_PROVIDER if mode == "coreai" else CPU_EP)
+        assert len(env.calls) == (0 if mode == "coreai" else 1)
+        if mode == "coreai":
+            assert vectors[0][:2] == [1.0, 0.0]
+            assert vectors[2][:2] == [0.0, 1.0]
+        text_session, provider = emb._load_clip_session(tmp_path / "text.onnx", encoder="text")
+        assert provider == CPU_EP
+        assert text_session.get_providers() == [CPU_EP]
+    finally:
+        await emb.close()
+    assert emb.active_provider == "unloaded"
+
+
+@pytest.mark.parametrize(
+    ("mode", "ep"), [("coreml", COREML_EP), ("cuda", CUDA_EP), ("migraphx", MIGRAPHX_EP)]
+)
+@pytest.mark.parametrize("failure", ["missing", "init", "silent", "run", "nan"])
+def test_accelerated_provider_fallback(monkeypatch, mode, ep, failure):
+    def factory(_path):
+        accelerated = ep in env.calls[-1]["providers"]
+
+        def run(_outputs, _feeds):
+            if accelerated and failure == "run":
+                raise RuntimeError(f"{ep} prediction failed")
+            result = float("nan") if accelerated and failure == "nan" else 42.0
+            return [np.array([result], dtype=np.float32)]
+
+        return types.SimpleNamespace(run=run)
+
+    env = _FakeOrtEnv(
+        available_providers=[CPU_EP] if failure == "missing" else [ep, CPU_EP],
+        fail_provider=ep if failure == "init" else None,
+        silent_cpu_fallback=failure == "silent",
+        session_factory=factory,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", env.module)
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin" if mode == "coreml" else "linux")
+    label = f"test:{mode}"
+    session, initial = create_onnx_session(
+        "fixture.onnx",
+        acceleration=AccelerationConfig(provider=mode),
+        allow_coreml=mode == "coreml",
+        allow_cuda=mode == "cuda",
+        allow_migraphx=mode == "migraphx",
+        label=label,
+    )
+    assert initial == (ep if failure in {"run", "nan"} else CPU_EP)
+    for _ in range(2):
+        assert session.run(None, {})[0].item() == 42.0
+    assert session.provider == CPU_EP
+    assert len(env.calls) == (1 if failure in {"missing", "silent"} else 2)
+    assert ort_runtime.inference_health()[label]["provider"] == CPU_EP
+
+
+def test_videotoolbox_probe_caches_ffmpeg_capabilities(monkeypatch):
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        assert kwargs["timeout"] == 5
+        return types.SimpleNamespace(stdout="Hardware acceleration methods:\nvideotoolbox\n")
+
+    probe_videotoolbox.cache_clear()
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
+    monkeypatch.setattr(ort_runtime.subprocess, "run", run)
+    try:
+        assert probe_videotoolbox("/usr/bin/ffmpeg")
+        assert probe_videotoolbox("/usr/bin/ffmpeg")
+        assert calls == [["/usr/bin/ffmpeg", "-hide_banner", "-hwaccels"]]
+        monkeypatch.setattr(ort_runtime.sys, "platform", "linux")
+        assert not probe_videotoolbox("/opt/ffmpeg")
+        assert len(calls) == 1
+    finally:
+        probe_videotoolbox.cache_clear()

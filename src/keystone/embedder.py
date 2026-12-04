@@ -19,12 +19,26 @@ from PIL import Image
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, EmbeddingsConfig
-from .ort_runtime import create_onnx_session, extract_openvino_device
+from .coreai_clip import (
+    CLIP_DIM,
+    CLIP_IMAGE_SIZE,
+    CLIP_MAX_BATCH,
+    COREAI_PROVIDER,
+    CoreAIVisionSession,
+)
+from .ort_runtime import (
+    CPU_EP,
+    MIGRAPHX_EP,
+    GuardedSession,
+    create_onnx_session,
+    extract_openvino_device,
+    outputs_are_finite,
+    session_provider_label,
+)
 
 LOG = logging.getLogger(__name__)
 
 CLIP_MODEL_NAME = "clip-ViT-L-14"
-CLIP_DIM = 768
 DEFAULT_CLIP_HF_REPO = "Xenova/clip-vit-large-patch14"
 CLIP_HF_REVISION = "c307790166907339eed5a9a53a249af534102536"
 CLIP_FILE_SHA256: dict[str, str] = {
@@ -43,11 +57,8 @@ CLIP_FILE_SHA256: dict[str, str] = {
     "onnx/vision_model_q4f16.onnx": "46c54f1fdabca466ed8f02967347d5070c8a05211f93f2e390140befc26c441f",
 }
 _CLIP_CONTEXT = 77
-_CLIP_SIZE = 224
 _CLIP_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 _CLIP_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
-# Upper bound on images per vision forward pass in embed_images_batch (bounds peak RAM).
-_CLIP_MAX_BATCH = 16
 
 # embeddings.quantization -> ONNX filename suffix in the Xenova/clip-vit-large-patch14 repo.
 # Benchmarked on onnxruntime CPUExecutionProvider (see README "Resource tuning"):
@@ -136,15 +147,15 @@ def preprocess_clip_image(img: Image.Image) -> np.ndarray:
     """CLIP ViT-L/14 preprocessing: shortest side 224 bicubic, center crop, normalize CHW."""
     rgb = img.convert("RGB")
     w, h = rgb.size
-    scale = _CLIP_SIZE / min(w, h)
+    scale = CLIP_IMAGE_SIZE / min(w, h)
     rgb = rgb.resize(
-        (max(_CLIP_SIZE, round(w * scale)), max(_CLIP_SIZE, round(h * scale))),
+        (max(CLIP_IMAGE_SIZE, round(w * scale)), max(CLIP_IMAGE_SIZE, round(h * scale))),
         Image.Resampling.BICUBIC,
     )
     rw, rh = rgb.size
-    left = (rw - _CLIP_SIZE) // 2
-    top = (rh - _CLIP_SIZE) // 2
-    rgb = rgb.crop((left, top, left + _CLIP_SIZE, top + _CLIP_SIZE))
+    left = (rw - CLIP_IMAGE_SIZE) // 2
+    top = (rh - CLIP_IMAGE_SIZE) // 2
+    rgb = rgb.crop((left, top, left + CLIP_IMAGE_SIZE, top + CLIP_IMAGE_SIZE))
     pixels = np.asarray(rgb, dtype=np.float32) / 255.0
     pixels = (pixels - _CLIP_MEAN) / _CLIP_STD
     return pixels.transpose(2, 0, 1)
@@ -218,8 +229,6 @@ class ClipOnnxEmbedder:
         self._unload_task: asyncio.Task[None] | None = None
         self.text_model_loads = 0
         self.text_model_unloads = 0
-        self.active_provider: str = "unloaded"
-        self.text_active_provider: str = "unloaded"
         self._openvino_device: str | None = None
 
     @property
@@ -230,13 +239,27 @@ class ClipOnnxEmbedder:
     def text_model_loaded(self) -> bool:
         return self._text_sess is not None
 
+    @property
+    def active_provider(self) -> str:
+        return session_provider_label(self._vision_sess) if self._vision_sess is not None else "unloaded"
+
+    @property
+    def text_active_provider(self) -> str:
+        return session_provider_label(self._text_sess) if self._text_sess is not None else "unloaded"
+
+    @property
+    def _vision_model_name(self) -> str:
+        if self.active_provider == COREAI_PROVIDER:
+            return Path(self.config.coreai_vision_model).name
+        return self._vision_path.name
+
     def status(self) -> dict[str, Any]:
         return {
             "provider": self.active_provider,
             "textProvider": self.text_active_provider,
             "openvinoDevice": self._openvino_device,
             "quantization": self.quantization,
-            "visionModel": self._vision_path.name,
+            "visionModel": self._vision_model_name,
             "textModel": self._text_path.name,
             "textModelLoaded": self.text_model_loaded,
             "lazyTextModel": self.lazy_text_model,
@@ -274,75 +297,92 @@ class ClipOnnxEmbedder:
                 url = f"https://huggingface.co/{self.config.hf_repo}/resolve/{revision}/{rel}"
                 _download_file(url, target, expected_sha256=expected_sha256)
 
-    def _verify_vision_finite_sync(self, sess: Any) -> bool:
-        """Smoke-test a non-CPU vision session once so FP16/int8 NaN overflows fall back at load."""
+    def _load_clip_session(self, path: Path, *, encoder: str) -> tuple[GuardedSession, str]:
+        sess, provider = create_onnx_session(
+            path,
+            threads=self.config.threads,
+            acceleration=self.acceleration,
+            allow_cuda=True,
+            # MIGraphX recompiles for each input shape, and text inputs vary in length
+            allow_migraphx=encoder == "vision",
+            label=f"clip:{encoder}",
+        )
+        if provider == CPU_EP:
+            return sess, provider
         try:
-            in_name = sess.get_inputs()[0].name
-            sample = np.zeros((1, 3, _CLIP_SIZE, _CLIP_SIZE), dtype=np.float32)
-            out = sess.run(None, {in_name: sample})
-            return bool(out) and all(bool(np.all(np.isfinite(np.asarray(arr)))) for arr in out)
+            inputs = sess.get_inputs()
+            if encoder == "vision":
+                sample = np.zeros((1, 3, CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE), dtype=np.float32)
+                feed = {inputs[0].name: sample}
+            else:
+                ids = np.zeros((1, _CLIP_CONTEXT), dtype=np.int64)
+                ids[0, :2] = (49406, 49407)
+                mask = np.zeros_like(ids)
+                mask[0, :2] = 1
+                feed = {inp.name: mask if "mask" in inp.name.lower() else ids for inp in inputs}
+            if outputs_are_finite(sess.run(None, feed)):
+                return sess, session_provider_label(sess)
+            LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
         except Exception as exc:
-            LOG.warning("CLIP vision sanity check failed on %s: %s", self.active_provider, exc)
-            return False
+            LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, exc)
+        return create_onnx_session(
+            path,
+            threads=self.config.threads,
+            acceleration=self.acceleration,
+            allow_openvino=False,
+            label=f"clip:{encoder}",
+        )
 
-    def _verify_text_finite_sync(self, sess: Any) -> bool:
-        """Smoke-test a non-CPU text session once so FP16/int8 NaN overflows fall back at load."""
+    def _load_vision_session(self) -> GuardedSession:
+        if not self.config.coreai_vision_model or (
+            self.acceleration is not None and (
+                self.acceleration.provider != "auto" or "clip:vision" in self.acceleration.cpu_models
+            )
+        ):
+            return self._load_clip_session(self._vision_path, encoder="vision")[0]
+        if self.quantization != "fp32" or self.config.hf_repo != DEFAULT_CLIP_HF_REPO:
+            LOG.warning("Core AI CLIP requires the default CLIP repo and fp32 profile; using ONNX")
+            return self._load_clip_session(self._vision_path, encoder="vision")[0]
+
+        def load_cpu() -> GuardedSession:
+            return create_onnx_session(
+                self._vision_path, threads=self.config.threads, allow_openvino=False, label="clip:vision"
+            )[0]
+
         try:
-            ids = np.zeros((1, _CLIP_CONTEXT), dtype=np.int64)
-            ids[0, 0] = 49406
-            ids[0, 1] = 49407
-            mask = np.zeros((1, _CLIP_CONTEXT), dtype=np.int64)
-            mask[0, :2] = 1
-            feed: dict[str, Any] = {}
-            for inp in sess.get_inputs():
-                feed[inp.name] = mask if "mask" in inp.name.lower() else ids
-            out = sess.run(None, feed)
-            return bool(out) and all(bool(np.all(np.isfinite(np.asarray(arr)))) for arr in out)
+            session = CoreAIVisionSession(Path(self.config.coreai_vision_model), self.config.coreai_python)
         except Exception as exc:
-            LOG.warning("CLIP text sanity check failed on %s: %s", self.text_active_provider, exc)
-            return False
+            LOG.warning("Could not start Core AI CLIP vision: %s; using CPU", exc)
+            return load_cpu()
+
+        return GuardedSession(
+            session, label="clip:vision", provider=COREAI_PROVIDER, cpu_fallback=lambda: load_cpu().wrapped
+        )
 
     def _ensure_and_load_sync(self) -> None:
         self._ensure_files_sync()
 
         from tokenizers import Tokenizer
 
-        self._vision_sess, self.active_provider = create_onnx_session(
-            self._vision_path,
-            threads=self.config.threads,
-            acceleration=self.acceleration,
-            allow_openvino=True,
-            label="clip:vision",
-        )
-        if (
-            extract_openvino_device(self.active_provider) is not None
-            and not self._verify_vision_finite_sync(self._vision_sess)
-        ):
-            LOG.warning(
-                "CLIP vision session on %s produced non-finite output (quantization=%s); "
-                "falling back to CPUExecutionProvider (use embeddings.quantization=fp32 for OpenVINO GPU)",
-                self.active_provider,
-                self.quantization,
-            )
-            self._vision_sess, self.active_provider = create_onnx_session(
-                self._vision_path,
-                threads=self.config.threads,
-                acceleration=self.acceleration,
-                allow_openvino=False,
-                label="clip:vision",
-            )
-        self._openvino_device = extract_openvino_device(self.active_provider)
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         self._tokenizer.no_padding()
         self._tokenizer.enable_truncation(_CLIP_CONTEXT)
-        if not self.lazy_text_model:
-            self._text_sess = self._load_text_session_sync()
+        vision = self._load_vision_session()
+        try:
+            if not self.lazy_text_model:
+                self._text_sess = self._load_text_session_sync()
+        except BaseException:
+            if isinstance(vision.wrapped, CoreAIVisionSession):
+                vision.close()
+            raise
+        self._vision_sess = vision
+        self._openvino_device = extract_openvino_device(self.active_provider)
         LOG.info(
-            "Loaded CLIP ViT-L/14 ONNX from %s (quantization=%s, vision=%s, text=%s, "
+            "Loaded CLIP ViT-L/14 (ONNX cache=%s, quantization=%s, vision=%s, text=%s, "
             "provider=%s, threads=%d)",
             self.model_dir,
             self.quantization,
-            self._vision_path.name,
+            self._vision_model_name,
             "loaded" if self._text_sess is not None else "lazy (loads on first text query)",
             self.active_provider,
             self.config.threads,
@@ -353,32 +393,7 @@ class ClipOnnxEmbedder:
             # Files are fetched in prepare(); re-check in case the cache was pruned since.
             self._ensure_files_sync()
         started = time.monotonic()
-        sess, provider = create_onnx_session(
-            self._text_path,
-            threads=self.config.threads,
-            acceleration=self.acceleration,
-            allow_openvino=True,
-            label="clip:text",
-        )
-        self.text_active_provider = provider
-        if (
-            extract_openvino_device(provider) is not None
-            and not self._verify_text_finite_sync(sess)
-        ):
-            LOG.warning(
-                "CLIP text session on %s produced non-finite output (quantization=%s); "
-                "falling back to CPUExecutionProvider (use embeddings.quantization=fp32 for OpenVINO GPU)",
-                provider,
-                self.quantization,
-            )
-            sess, provider = create_onnx_session(
-                self._text_path,
-                threads=self.config.threads,
-                acceleration=self.acceleration,
-                allow_openvino=False,
-                label="clip:text",
-            )
-            self.text_active_provider = provider
+        sess, provider = self._load_clip_session(self._text_path, encoder="text")
         self.text_model_loads += 1
         LOG.info(
             "Loaded CLIP text encoder %s in %.2fs (provider=%s, load #%d)",
@@ -420,7 +435,6 @@ class ClipOnnxEmbedder:
                 return
             # In-flight encodes hold their own session reference, so dropping ours is safe.
             self._text_sess = None
-            self.text_active_provider = "unloaded"
             self.text_model_unloads += 1
             LOG.info("Unloaded idle CLIP text encoder after %.0fs without text queries", idle)
 
@@ -478,9 +492,17 @@ class ClipOnnxEmbedder:
                 right = max(left + 1, min(w, round(x2 * w)))
                 bottom = max(top + 1, min(h, round(y2 * h)))
                 tensors.append(preprocess_clip_image(img.crop((left, top, right, bottom))))
-        batch = np.stack(tensors).astype(np.float32)
-        embeds = self._vision_sess.run(["image_embeds"], {"pixel_values": batch})[0]
+        embeds = self._run_vision(np.stack(tensors).astype(np.float32))
         return [l2_normalize(row.tolist(), CLIP_DIM) for row in embeds]
+
+    def _run_vision(self, batch: np.ndarray) -> np.ndarray:
+        sess = self._vision_sess
+        if len(batch) > 1 and session_provider_label(sess) == MIGRAPHX_EP:
+            # MIGraphX compiles a program per input shape, so keep the batch size at 1
+            return np.concatenate(
+                [sess.run(["image_embeds"], {"pixel_values": image[None]})[0] for image in batch]
+            )
+        return sess.run(["image_embeds"], {"pixel_values": batch})[0]
 
     def _encode_images_sync(self, images: list[bytes]) -> list[list[float] | None]:
         """Embed whole images in batched forward passes; undecodable images map to None."""
@@ -495,9 +517,9 @@ class ClipOnnxEmbedder:
             except Exception as exc:  # PIL raises many types for truncated/corrupt bytes
                 LOG.debug("Skipping undecodable image #%d (%d bytes): %s", idx, len(data), exc)
         out: list[list[float] | None] = [None] * len(images)
-        for start in range(0, len(tensors), _CLIP_MAX_BATCH):
-            batch = np.stack(tensors[start : start + _CLIP_MAX_BATCH]).astype(np.float32)
-            embeds = self._vision_sess.run(["image_embeds"], {"pixel_values": batch})[0]
+        for start in range(0, len(tensors), CLIP_MAX_BATCH):
+            batch = np.stack(tensors[start : start + CLIP_MAX_BATCH]).astype(np.float32)
+            embeds = self._run_vision(batch)
             for offset, row in enumerate(embeds):
                 out[slots[start + offset]] = l2_normalize(row.tolist(), CLIP_DIM)
         return out
@@ -536,11 +558,12 @@ class ClipOnnxEmbedder:
             self._unload_task.cancel()
         self._unload_task = None
         self._text_sess = None
+        vision = getattr(self._vision_sess, "wrapped", None)
+        if isinstance(vision, CoreAIVisionSession):
+            await asyncio.to_thread(vision.close)
         self._vision_sess = None
         self._tokenizer = None
         self._ready = False
-        self.active_provider = "unloaded"
-        self.text_active_provider = "unloaded"
         self._openvino_device = None
 
 

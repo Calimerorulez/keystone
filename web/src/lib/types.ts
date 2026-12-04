@@ -4,13 +4,24 @@
 
 export type Dict = Record<string, unknown>
 
+export interface ProtectAiSettings {
+  ram?: boolean
+  stt?: boolean
+  faceRecognition?: boolean
+  lpr?: boolean
+  faceEnhance?: boolean
+  aiSummary?: boolean
+}
+
 export interface ControlStatus {
+  enabled?: boolean
   adopted?: boolean
   connected?: boolean
   connections?: number
   lastError?: string | null
   consoleName?: string
   protectVersion?: string
+  protectAiSettings?: ProtectAiSettings
   commands?: Record<string, number>
 }
 
@@ -45,12 +56,15 @@ export interface WorkerStatus {
 }
 
 export interface VisionStatus {
+  ready?: boolean
+  lastError?: string | null
   provider?: string
   model?: string
   baseUrl?: string
   maxFrames?: number
   frameLayout?: string
   layout?: string
+  protectAiSummary?: boolean
 }
 
 export interface EmbeddingsStatus {
@@ -75,6 +89,10 @@ export interface AccelerationStatus {
   openvinoDevice?: string
   openvino?: boolean
   precision?: string
+  coremlAvailable?: boolean
+  coremlComputeUnits?: string
+  coremlModelFormat?: string
+  coremlCacheDir?: string
   activeProviders?: Record<string, string>
   gpuWatchdog?: {
     restartOnLoss?: boolean
@@ -119,6 +137,7 @@ export interface LprStatus {
 export interface SttStatus {
   enabled?: boolean
   ready?: boolean
+  protectEnabled?: boolean
   model?: string
   quantization?: string
   completed?: number
@@ -181,6 +200,7 @@ export interface PairedCamera {
   platesRecognized?: number
   packagesDetected?: number
   vaapiActive?: boolean
+  hwaccelBackend?: "vaapi" | "videotoolbox" | null
 }
 
 export interface AiPortStatus {

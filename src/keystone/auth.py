@@ -9,7 +9,11 @@ import ipaddress
 import secrets
 import socket
 import time
+from collections.abc import Iterable
 from typing import Any
+from urllib.parse import urlsplit
+
+from .peer_networks import parse_peer_network
 
 _CRYPT64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 _SHA512_CRYPT_DEFAULT_ROUNDS = 5000
@@ -216,23 +220,97 @@ def normalize_ip(raw: str | None) -> str | None:
     return str(addr)
 
 
-def is_controller_peer(remote: str | None, controller_host: str) -> bool:
-    """Return True iff the peer IP ``remote`` belongs to ``controller_host``."""
-    remote_ip = normalize_ip(remote)
-    if remote_ip is None:
-        return False
+def resolve_controller_ips(controller_host: str) -> set[str]:
+    """Return canonical IP addresses for a configured literal or hostname."""
     host = (controller_host or "").strip()
     if not host:
-        return False
+        return set()
     ctrl_ip = normalize_ip(host)
     if ctrl_ip is not None:
-        return remote_ip == ctrl_ip
+        return {ctrl_ip}
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError:
+        return set()
+    return {ip for info in infos if (ip := normalize_ip(info[4][0])) is not None}
+
+
+def is_controller_peer(
+    remote: str | None,
+    controller_host: str,
+    trusted_peers: Iterable[str] = (),
+    *,
+    controller_ips: set[str] | None = None,
+) -> bool:
+    """Check the TCP peer against the controller and any explicit trusted peer networks."""
+    remote_ip = normalize_ip(remote)
+    if remote_ip is None:
         return False
-    resolved = {normalize_ip(info[4][0]) for info in infos}
-    return remote_ip in resolved
+    if controller_ips is None:
+        controller_ips = resolve_controller_ips(controller_host)
+    if remote_ip in controller_ips:
+        return True
+    addr = ipaddress.ip_address(remote_ip)
+    return any(addr in parse_peer_network(peer) for peer in trusted_peers)
+
+
+def matches_controller_hosts(
+    hosts: list[Any],
+    controller_host: str,
+    control_port: int,
+    *,
+    controller_ips: set[str] | None = None,
+) -> bool:
+    """Return True iff ``hosts`` contains an entry targeting ``controller_host:control_port``.
+
+    For a hostname, also accept its DNS-resolved IPs. Callers can reuse the DNS result
+    from the peer check. Trusted peer addresses are only used to authorize the TCP source.
+    """
+    host = (controller_host or "").strip()
+    if not host:
+        return False
+
+    ctrl_ip = normalize_ip(host)
+    if ctrl_ip is not None:
+        allowed = {ctrl_ip}
+    else:
+        if controller_ips is None:
+            controller_ips = resolve_controller_ips(host)
+        allowed = {host.lower()} | controller_ips
+
+    for entry in hosts:
+        if not isinstance(entry, str):
+            continue
+        raw = entry.strip()
+        if not raw:
+            continue
+        if "://" in raw:
+            if not raw.lower().startswith("wss://"):
+                continue
+            candidate = raw
+        elif ":" in raw and not raw.startswith("[") and normalize_ip(raw) is not None:
+            candidate = f"wss://[{raw}]"
+        else:
+            candidate = f"wss://{raw}"
+        try:
+            parsed = urlsplit(candidate)
+            port = parsed.port or 7442
+        except ValueError:
+            continue
+        if (
+            not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+            or port != control_port
+        ):
+            continue
+        entry_host = normalize_ip(parsed.hostname) or parsed.hostname.lower()
+        if entry_host in allowed:
+            return True
+    return False
 
 
 class AuthRateLimiter:

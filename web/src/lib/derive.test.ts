@@ -12,6 +12,7 @@ import {
   matchesSearch,
   mergeFeed,
   overallHealth,
+  overviewSummary,
   providerLabel,
   resolveCameraName,
   safeThumb,
@@ -47,6 +48,83 @@ describe("formatters", () => {
 })
 
 describe("acceleration", () => {
+  it("shows Core AI without assuming which compute unit is active", () => {
+    expect(detectAcceleration({
+      acceleration: { activeProviders: { embeddingsVision: "CoreAI" } },
+    })).toMatchObject({ label: "Core AI", hardware: false, models: [{ provider: "Core AI", hardware: false }] })
+  })
+
+  it("reports loaded CUDA sessions, CPU fallback and idle models", () => {
+    const view = (activeProviders: Record<string, string>) => detectAcceleration({
+      acceleration: { provider: "cuda", precision: "FP16", activeProviders },
+    })
+    const lazy = { faceEnhancer: "unloaded" }
+    const cuda = { ...lazy, faceDetector: "CUDAExecutionProvider" }
+    expect(view(cuda)).toMatchObject({
+      label: "CUDA · GPU", detail: "CUDAExecutionProvider on 1/1 loaded models", hardware: true,
+      models: [{ provider: "Unloaded", loaded: false }, { provider: "CUDA", hardware: true }],
+    })
+    const cpu = { ...lazy, faceRecognizer: "CPUExecutionProvider" }
+    expect(view({ ...cuda, ...cpu })).toMatchObject({ label: "CUDA + CPU", detail: "CUDAExecutionProvider on 1/2 loaded models" })
+    expect(view(cpu)).toMatchObject({ label: "CPU", hardware: false })
+    expect(view(lazy)).toMatchObject({ label: "Idle", hardware: false })
+    for (const providers of [cuda, cpu, lazy]) expect(view(providers).precision).toBeUndefined()
+  })
+
+  it("reports loaded MIGraphX sessions, CPU fallback and idle models", () => {
+    const view = (activeProviders: Record<string, string>) => detectAcceleration({
+      acceleration: { provider: "migraphx", precision: "FP16", activeProviders },
+    })
+    const lazy = { embeddingsText: "unloaded" }
+    const mgx = { ...lazy, embeddingsVision: "MIGraphXExecutionProvider" }
+    expect(view(mgx)).toMatchObject({
+      label: "MIGraphX · GPU", detail: "MIGraphXExecutionProvider on 1/1 loaded models", hardware: true,
+      models: [{ provider: "Unloaded", loaded: false }, { provider: "MIGraphX", hardware: true }],
+    })
+    const cpu = { ...lazy, aiportDetector: "CPUExecutionProvider" }
+    expect(view({ ...mgx, ...cpu })).toMatchObject({ label: "MIGraphX + CPU", detail: "MIGraphXExecutionProvider on 1/2 loaded models" })
+    expect(view(cpu)).toMatchObject({ label: "CPU", hardware: false })
+    expect(view(lazy)).toMatchObject({ label: "Idle", detail: "No MIGraphX sessions loaded", hardware: false })
+  })
+
+  it("shows active CoreML compute units and reflects CPU fallback", () => {
+    const acceleration = {
+      provider: "auto",
+      openvinoDevice: "AUTO:GPU,CPU",
+      coremlAvailable: true,
+      coremlComputeUnits: "CPUAndNeuralEngine",
+      coremlModelFormat: "MLProgram",
+      activeProviders: { faceDetector: "CoreMLExecutionProvider" },
+    }
+    expect(detectAcceleration({ acceleration })).toMatchObject({
+      label: "CoreML · ANE",
+      detail: "CoreML (CPUAndNeuralEngine)",
+      precision: "MLProgram",
+      hardware: true,
+      models: [{ key: "faceDetector", provider: "CoreML", hardware: true }],
+    })
+    expect(detectAcceleration({ acceleration: { ...acceleration, coremlComputeUnits: "CPUOnly" } }))
+      .toMatchObject({ label: "CoreML · CPU", hardware: false, models: [{ hardware: false }] })
+    expect(detectAcceleration({
+      acceleration: { ...acceleration, provider: "coreml", activeProviders: { faceDetector: "CPUExecutionProvider" } },
+    })).toMatchObject({ label: "CPU", hardware: false })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        precision: "FP16",
+        activeProviders: { embeddingsVision: "OpenVINOExecutionProvider(AUTO:GPU,CPU)" },
+      },
+    })).toMatchObject({ label: "OpenVINO · AUTO:GPU,CPU", detail: "OpenVINO on AUTO:GPU,CPU", precision: "FP16", hardware: true })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        activeProviders: { embeddingsVision: "CPUExecutionProvider" },
+      },
+    })).toMatchObject({ label: "CPU", hardware: false })
+  })
+
   it("prefers the explicit label and lists per-model providers", () => {
     expect(detectAcceleration(status).label).toBe("OpenVINO · GPU")
     const live = detectAcceleration({
@@ -154,6 +232,12 @@ describe("activity feed", () => {
 })
 
 describe("services", () => {
+  it("shows a vision authentication error before a caption failure streak", () => {
+    const error = "OpenAI-compatible HTTP 401: check vision.api_key and backend permissions"
+    expect(service("vision", { ...status, vision: { ...status.vision, ready: false, lastError: error } }))
+      .toMatchObject({ tone: "error", state: "Failing", error })
+  })
+
   it("summarises every subsystem from the demo payload", () => {
     const control = service("control")
     expect(control).toMatchObject({ tone: "ok", state: "Online", headline: "Home NVR" })
@@ -220,7 +304,59 @@ describe("services", () => {
     expect(service("vision", { vision: vis, worker: { completed: 0, failed: 1 } }, [])).toMatchObject({ state: "Ready" })
     expect(service("vision", { vision: vis, worker: { completed: 2, failed: 9 } }, [])).toMatchObject({ state: "Ready" })
 
-    expect(service("vision", {}, [])).toMatchObject({ tone: "off", state: "Disabled" })
+    expect(service("vision", {}, [])).toMatchObject({
+      tone: "off",
+      state: "Disabled",
+      disabledHint: "vision.provider, base_url, model",
+    })
+  })
+
+  it("flags Speech to text when Protect disables enableSTT and notes postVLM=false on Vision", () => {
+    const sttOff: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: false, aiSummary: false } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: false },
+      vision: { ...status.vision, protectAiSummary: false },
+    }
+    const speech = service("stt", sttOff)
+    expect(speech).toMatchObject({
+      tone: "warn",
+      state: "Off in Protect",
+      noticeLabel: "Disabled in UniFi Protect",
+    })
+    expect(speech.notice).toContain("Basic Understanding")
+
+    const vision = service("vision", sttOff)
+    expect(vision).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(vision.chips.map((c) => c.label)).toContain("Protect AI Summary off")
+
+    const feed = mergeFeed(events, activity, sttOff.cameras)
+    const health = overallHealth(deriveServices(sttOff, events, feed))
+    expect(health).toMatchObject({ tone: "warn", title: "Speech to text needs attention" })
+    expect(health.attention.map((s) => s.id)).toEqual(["stt"])
+
+    const sttOn: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: true, aiSummary: true } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: true },
+      vision: { ...status.vision, protectAiSummary: true },
+    }
+    const speechOn = service("stt", sttOn)
+    expect(speechOn).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(speechOn.notice).toBeUndefined()
+    expect(service("vision", sttOn).chips.map((c) => c.label)).not.toContain("Protect AI Summary off")
+
+    // Protect 7.3 consoles have separate AI Summary / Speech-to-Text toggles, not Basic Understanding.
+    const legacyOff: KeystoneStatus = {
+      ...sttOff,
+      control: { ...sttOff.control, protectVersion: "7.3.74" },
+    }
+    const legacySpeech = service("stt", legacyOff)
+    expect(legacySpeech.notice).toContain("Settings → Intelligence")
+    expect(legacySpeech.notice).not.toContain("Basic Understanding")
+    const legacyChip = service("vision", legacyOff).chips.find((c) => c.label === "Protect AI Summary off")
+    expect(legacyChip?.title).toContain("Settings → Intelligence")
+    expect(legacyChip?.title).not.toContain("Basic Understanding")
   })
 
   it("rolls subsystem tones up into one headline", () => {
@@ -242,9 +378,68 @@ describe("services", () => {
     expect(services.find((s) => s.id === "aiport")).toMatchObject({ state: "Off" })
     expect(overallHealth(services).tone).not.toBe("ok")
   })
+
+  it("treats AI-Port-only mode (control disabled) as operational when AI Port is online", () => {
+    const standalone: KeystoneStatus = {
+      control: { enabled: false, adopted: false, connected: false },
+      embeddings: { enabled: false },
+      vision: { provider: "disabled", model: "" },
+      aiport: { enabled: true, connected: true, adopted: true, model: "UP AI PORT X", pairedCameras: [] },
+    }
+    const services = deriveServices(standalone, [], [])
+    expect(services.find((s) => s.id === "control")).toMatchObject({
+      tone: "off",
+      state: "Off",
+      disabledHint: "device.enabled: true",
+    })
+    expect(overallHealth(services)).toMatchObject({
+      tone: "ok",
+      title: "All systems operational",
+      detail: "1 of 1 services healthy",
+    })
+    expect(overviewSummary(standalone)).toEqual({
+      subtitle: "Standalone Virtual AI Port for UniFi Protect",
+      adoption: "AI Port adopted",
+    })
+    expect(overviewSummary({ ...standalone, aiport: { ...standalone.aiport, adopted: false } })).toEqual({
+      subtitle: "Standalone Virtual AI Port for UniFi Protect",
+      adoption: "Waiting for AI Port adoption in UniFi Protect",
+    })
+  })
 })
 
 describe("cameras", () => {
+  it("shows the paired camera name alongside its MAC and falls back to the MAC alone", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "021122334401", name: "Front Porch" },
+          { deviceId: "021122334402" },
+        ],
+      },
+    })
+    expect(cameras).toMatchObject([
+      { id: "021122334401", name: "Front Porch", showId: true },
+      { id: "021122334402", name: "021122334402", showId: false },
+    ])
+  })
+
+  it("labels VideoToolbox and VA-API with support for older status payloads", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "a", hwaccelBackend: "videotoolbox", vaapiActive: false },
+          { deviceId: "b", hwaccelBackend: "vaapi" },
+          { deviceId: "c", vaapiActive: true },
+          { deviceId: "d", hwaccelBackend: null, vaapiActive: true },
+        ],
+      },
+    })
+    expect(cameras.map((cam) => cam.hwaccelLabel)).toEqual(["VideoToolbox", "VA-API", "VA-API", null])
+  })
+
   const cams = deriveCameras(status)
 
   it("derives streaming state, channels and detections", () => {

@@ -11,7 +11,7 @@ import sys
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -691,6 +691,43 @@ def test_inbox_motion_gate_blocks_static_ir_false_positives():
     assert [e["edgeType"] for e in ev_move] == ["moving"]
 
 
+def test_weak_person_needs_consecutive_evidence_before_enter():
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.71, (600, 600, 200, 350), (0.6, 0.6, 0.8, 0.95))
+
+    # Motion in the same patch can coincide with intermittent weak person boxes.
+    samples = [
+        ([person], True),
+        ([], True),
+        ([person], True),
+        ([person], True),
+        ([person], False),
+        ([person], True),
+        ([person], True),
+    ]
+    for i, (detections, motion) in enumerate(samples):
+        assert tracker.update(
+            detections, frame, wall_ms=1000 + i * 500, stream_ms=i * 500,
+            box_motion_fn=Mock(return_value=motion),
+        ) == []
+
+    # A sustained observation still confirms a person standing in place.
+    events = tracker.update([person], frame, wall_ms=4500, stream_ms=3500, box_motion_fn=lambda _: True)
+    assert [event["edgeType"] for event in events] == ["enter"]
+    assert events[0]["descriptors"][0]["firstShownTimeMs"] == 3500
+
+
+def test_weak_person_moving_between_samples_confirms_on_second_hit():
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    first = Detection("person", 0.65, (300, 300, 200, 500), (0.3, 0.3, 0.5, 0.8))
+    moved = Detection("person", 0.67, (360, 300, 200, 500), (0.36, 0.3, 0.56, 0.8))
+    assert tracker.update([first], frame, wall_ms=1000, stream_ms=0) == []
+    events = tracker.update([moved], frame, wall_ms=1500, stream_ms=500)
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+
 async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(tmp_path: Path):
     import sys
 
@@ -1010,6 +1047,7 @@ async def test_stderr_retains_only_last_4k():
     assert await aiport._stderr_tail(stream) == b"a" * 4093 + b"end"
 
 
+@pytest.mark.parametrize("backend", ["vaapi", "videotoolbox"])
 @pytest.mark.parametrize(
     ("diagnostics", "expected"),
     [
@@ -1032,12 +1070,18 @@ async def test_stderr_retains_only_last_4k():
         (["Device creation failed"], False),
         (["Impossible to convert between the formats"], False),
         (["Failed to initialise VAAPI"], False),
+        (["VTDecoder session failed to allocate CVPixelBuffer"], False),
+        (["Hardware accelerator failed to decode picture"], False),
         (["Invalid decoder"] * 2 + ["FRAME"] + ["Invalid decoder"] * 2, True),
         (["CLEAN_EOF"] * 3, True),
     ],
 )
-async def test_analyzer_vaapi_reconnect_policy(tmp_path, monkeypatch, diagnostics, expected):
+async def test_analyzer_hardware_reconnect_policy(tmp_path, monkeypatch, backend, diagnostics, expected):
     svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = backend
+    if backend == "videotoolbox":
+        monkeypatch.setattr(aiport.sys, "platform", "darwin")
+        monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
     launch = asyncio.create_subprocess_exec
     hw = []
     script = (
@@ -1047,7 +1091,7 @@ async def test_analyzer_vaapi_reconnect_policy(tmp_path, monkeypatch, diagnostic
     )
 
     async def fake_exec(*args, **kwargs):
-        hw.append("-hwaccel" in args)
+        hw.append(args[args.index("-hwaccel") + 1] if "-hwaccel" in args else None)
         if len(hw) > len(diagnostics):
             svc._cameras.clear()
             raise OSError("test finished")
@@ -1068,8 +1112,98 @@ async def test_analyzer_vaapi_reconnect_policy(tmp_path, monkeypatch, diagnostic
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
-    assert hw == [True] * len(diagnostics) + [expected]
-    assert cam.vaapi_disabled is (not expected)
+    assert hw == [backend] * len(diagnostics) + [backend if expected else None]
+    assert cam.hwaccel_disabled is (not expected)
+
+
+async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "auto"
+    monkeypatch.setattr(aiport.sys, "platform", "darwin")
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(aiport, "probe_videotoolbox", probe)
+    assert await svc._analyzer_hwaccel(cam) == "videotoolbox"
+    probe.assert_called_once_with(svc.config.ffmpeg_path)
+    probe.return_value = False
+    assert await svc._analyzer_hwaccel(cam) is None
+    cam.hwaccel_backend = "videotoolbox"
+    status = svc.status()["pairedCameras"][0]
+    assert status["hwaccelBackend"] == "videotoolbox"
+    assert status["vaapiActive"] is False
+    cam.hwaccel_backend = "vaapi"
+    status = svc.status()["pairedCameras"][0]
+    assert status["hwaccelBackend"] == "vaapi"
+    assert status["vaapiActive"] is True
+
+
+async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
+    monkeypatch.setattr(aiport.sys, "platform", "darwin")
+    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"VideoToolbox hardware accelerator failed to decode picture\n")
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=AsyncMock(side_effect=TimeoutError)),
+        stderr=stderr,
+        returncode=1,
+    )
+    launch = AsyncMock(side_effect=[proc, asyncio.CancelledError])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    assert launch.await_count == 2
+    assert "videotoolbox" in launch.await_args_list[0].args
+    assert "-hwaccel" not in launch.await_args_list[1].args
+    assert cam.hwaccel_disabled
+
+
+@pytest.mark.parametrize("alternate_works", [True, False])
+async def test_videotoolbox_retries_with_p010_before_using_software(
+    tmp_path, monkeypatch, alternate_works
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
+    monkeypatch.setattr(aiport.sys, "platform", "darwin")
+    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+
+    def decoder(*, pixel_format=None):
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        if pixel_format:
+            stderr.feed_data(f"Invalid output format {pixel_format} for hwframe download.\n".encode())
+        else:
+            stdout.feed_data(_make_jpeg())
+        stdout.feed_eof()
+        stderr.feed_eof()
+        returncode = int(bool(pixel_format))
+        return SimpleNamespace(
+            stdout=stdout, stderr=stderr, returncode=returncode, wait=AsyncMock(return_value=returncode)
+        )
+
+    launch = AsyncMock(
+        side_effect=[
+            decoder(pixel_format="nv12"),
+            decoder(pixel_format=None if alternate_works else "p010le"),
+            asyncio.CancelledError,
+        ]
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    commands = [call.args for call in launch.await_args_list]
+    assert "format=nv12" in commands[0][commands[0].index("-vf") + 1]
+    assert "format=p010le" in commands[1][commands[1].index("-vf") + 1]
+    assert ("-hwaccel" in commands[2]) == alternate_works
+    if alternate_works:
+        assert commands[2] == commands[1]
+        assert cam.frames_analyzed == 1
+    assert cam.hwaccel_disabled == (not alternate_works)
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
@@ -1443,6 +1577,46 @@ async def test_flv_relay_subprocess_stderr_redacts_path_keys_and_credentials(tmp
         await server.wait_closed()
 
 
+@pytest.mark.parametrize("include_audio", [False, True])
+async def test_flv_relay_reports_h264_requirement(tmp_path: Path, include_audio: bool):
+    from keystone.aiport_flv import FlvStreamRelay
+
+    fake_ffmpeg = tmp_path / "fake_codec_error_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[sys.argv.index('-tag:v') + 1] == '7'\n"
+        "print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
+        " file=sys.stderr)\n"
+        "print('Error initializing output stream 0:0 --', file=sys.stderr)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+
+    server, port = await _start_discard_ingest_server()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM_CODEC",
+        rtsp_url="rtsp://192.0.2.10/stream",
+        destination=f"tcp://127.0.0.1:{port}",
+        include_audio=include_audio,
+    )
+    try:
+        relay.start()
+        async with asyncio.timeout(3):
+            while relay.last_error is None:
+                await asyncio.sleep(0.05)
+        assert "Set the camera's main stream encoding to H.264" in relay.last_error
+        assert "incompatible with output codec id" in relay.last_error
+        assert relay.audio_active is include_audio
+        assert not relay.running
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
 async def test_flv_relay_start_ignored_while_stop_in_progress():
     from keystone.aiport_flv import FlvStreamRelay
 
@@ -1476,3 +1650,105 @@ async def test_flv_relay_start_ignored_while_stop_in_progress():
     await asyncio.wait_for(stop_task, timeout=2.0)
     assert relay._task is None
     assert relay._stopping is False
+
+
+async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
+    tmp_path: Path, monkeypatch
+):
+    """Non-AI UniFi cameras pair via UiStreamControl, which carries ip/port/uri, not a URL."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+
+    pair = {
+        "streaming": True,
+        "ip": "192.0.2.1",
+        "port": "7447",
+        "uri": "streamtoken",
+        "deviceID": "aabbccddeeff",
+        "width": 1920,
+        "height": 1080,
+        "fps": 30,
+    }
+    reply = await svc._dispatch_rpc("UiStreamControl", pair)
+    assert reply == {"status": "started", "usedPoints": 3}
+    cam = svc._cameras["AABBCCDDEEFF"]
+    assert cam.stream_url == "rtsp://192.0.2.1:7447/streamtoken"
+    assert (cam.width, cam.height, cam.fps) == (1920, 1080, 30)
+
+    listed = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert listed == [
+        {
+            "deviceID": "AABBCCDDEEFF",
+            "points": 3,
+            "streamUrl": "rtsp://192.0.2.1:7447/streamtoken",
+            "type": "ui",
+            "ip": "192.0.2.1",
+            "port": "7447",
+            "uri": "streamtoken",
+        }
+    ]
+
+    # ONVIF cameras paired alongside keep their own type
+    await svc._dispatch_rpc(
+        "OnvifStreamControl",
+        {"deviceID": "112233445566", "streaming": True, "streamUrl": "rtsp://192.0.2.2/live"},
+    )
+    types = {e["deviceID"]: e["type"] for e in (await svc._dispatch_rpc("GetStreamList", {}))["list"]}
+    assert types == {"AABBCCDDEEFF": "ui", "112233445566": "onvif"}
+
+    # IPv6 restream addresses are bracketed
+    await svc._dispatch_rpc(
+        "UiStreamControl", {**pair, "deviceID": "AABBCCDDEE00", "ip": "2001:db8::1"}
+    )
+    assert svc._cameras["AABBCCDDEE00"].stream_url == "rtsp://[2001:db8::1]:7447/streamtoken"
+
+    # Unpairing stops it like an ONVIF camera
+    reply = await svc._dispatch_rpc(
+        "UiStreamControl", {"streaming": False, "deviceID": "AABBCCDDEEFF"}
+    )
+    assert reply == {"status": "stopped", "usedPoints": 6}
+    assert "AABBCCDDEEFF" not in svc._cameras
+
+    # Without a restream address there is nothing to pull, so it errors instead of pairing
+    reply = await svc._dispatch_rpc(
+        "UiStreamControl", {"streaming": True, "deviceID": "AABBCCDDEE11"}
+    )
+    assert reply == {"status": "error", "description": "missing streamUrl"}
+    assert "AABBCCDDEE11" not in svc._cameras
+
+
+async def test_aiport_accepts_launchd_socket(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path)
+    cfg.device.advertise_ip = "127.0.0.1"
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    monkeypatch.setattr(svc, "_run_loop", AsyncMock())
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setattr(aiport, "activated_sockets", lambda name: [listener])
+        await svc.start()
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"https://127.0.0.1:{port}/", ssl=False) as response:
+                    assert response.status == 404
+        finally:
+            await svc.stop()
+        assert listener.fileno() == -1
+
+
+async def test_aiport_macos_privileged_port_reports_launchd_guidance(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path)
+    cfg.device.advertise_ip = "127.0.0.1"
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    monkeypatch.setattr(aiport, "activated_sockets", lambda name: [])
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(web.TCPSite, "start", AsyncMock(side_effect=PermissionError))
+    with pytest.raises(PermissionError, match="macos install-daemons"):
+        await svc.start()
+    assert not svc._mgmt_runner.sites

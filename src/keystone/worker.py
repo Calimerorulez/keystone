@@ -7,16 +7,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import heapq
 import itertools
 import json
 import logging
 import math
 import re
 import ssl
+import sys
 import tempfile
 import time
 from collections import Counter, OrderedDict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -261,6 +263,9 @@ _VERIFY_PROMPTS = {
 _RETRO_EXEC_BUDGET_S = 300.0
 # Concurrent thumbnail downloads per retroactive event.
 _RETRO_FETCH_CONCURRENCY = 4
+# Bound each historical inference on macOS, where the CPU and GPU share memory bandwidth.
+_MACOS_RETRO_EMBED_BATCH = 2
+_MACOS_RETRO_FOREGROUND_WAIT_S = 0.25
 # Protect smart-detect attribute keys worth turning into RAM tags (color, vehicle type, ...).
 _RETRO_ATTR_KEY_RE = re.compile(
     r"colou?r|type|make|brand|model|carrier|clothing|accessor", re.IGNORECASE
@@ -335,6 +340,9 @@ _PRIORITY_ORDER = {
     "indexImages": 4,
 }
 ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
+_PROTECT_CAPTION_BUDGET_S = 120.0
+_LOCAL_CAPTION_BUDGET_S = 600.0
+_LATE_CALLBACK_GRACE_S = 15.0
 _ENHANCE_BUDGET_SECONDS = 90.0
 _STT_BUDGET_SECONDS = 120.0
 _STT_REQUIRED_FIELDS = ("camera", "event", "reqUrl")
@@ -409,8 +417,9 @@ def append_activity(
     return item
 
 
+_EVENT_CAPTIONS = frozenset({"recognizeKeyFrames", "describeImage"})
 #: Worker operations that produce a vision caption (the dashboard's "Vision captions").
-_CAPTION_OPERATIONS = frozenset({"recognizeKeyFrames", "describeImage", "on_demand"})
+_CAPTION_OPERATIONS = _EVENT_CAPTIONS | {"on_demand"}
 
 
 def _job_category(operation: str) -> str:
@@ -427,6 +436,23 @@ class _QueuedJob:
     res_url: str = field(compare=False)
     admitted_at: float = field(compare=False)
     deadline: float = field(compare=False)
+
+
+class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
+    """Bounded live queue with nonblocking admission and dispatch."""
+
+    def get_runnable(self, *, allow_captions: bool) -> _QueuedJob | None:
+        if self.empty():
+            return None
+        if allow_captions or self._queue[0].operation not in _EVENT_CAPTIONS:
+            return self.get_nowait()
+
+        # Only scan the heap when its head is waiting on caption capacity.
+        job = min((j for j in self._queue if j.operation not in _EVENT_CAPTIONS), default=None)
+        if job is not None:
+            self._queue.remove(job)
+            heapq.heapify(self._queue)
+        return job
 
 
 @dataclass(slots=True)
@@ -1135,19 +1161,22 @@ class WorkerService:
         self.stt = stt
         self.lpr = lpr
         self.detector = detector
+        self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
         self.history = history
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
         # live slot, and workers only drain the retroactive queue while the live queue is empty.
-        self._queue: asyncio.PriorityQueue[_QueuedJob] = asyncio.PriorityQueue(
-            maxsize=config.max_queue_size
-        )
+        self._queue = _LiveJobQueue(maxsize=config.max_queue_size)
+        self._active_captions = 0
         self._retro_queue: asyncio.Queue[_QueuedJob] = asyncio.Queue(
             maxsize=max(1, int(config.embeddings.retroactive_max_queued))
         )
         self._work_ready = asyncio.Event()
+        self._live_queue_empty = asyncio.Event()
+        self._live_queue_empty.set()
+        self._retro_embed_batch = _MACOS_RETRO_EMBED_BATCH if sys.platform == "darwin" else None
         # At most one retroactive job runs at a time so the remaining workers stay free for
         # live events (worker_count >= 2).
         self._retro_concurrency = 1
@@ -2551,10 +2580,10 @@ class WorkerService:
             ram_type = body.get("ramType")
             if ram_type in ("video", "videoWithRecognition"):
                 op = "recognizeKeyFrames"
-                budget = 120.0
+                budget = _PROTECT_CAPTION_BUDGET_S
             elif ram_type == "image":
                 op = "describeImage"
-                budget = 120.0
+                budget = _PROTECT_CAPTION_BUDGET_S
             elif ram_type == "multipleImages":
                 if (
                     not self.config.embeddings.enabled
@@ -2650,6 +2679,7 @@ class WorkerService:
             if self._queue.full():
                 raise RuntimeError("Worker queue is full")
             self._queue.put_nowait(job)
+            self._live_queue_empty.clear()
             self._op_counts[job.operation] += 1
             self._queued_by_category[_job_category(job.operation)] += 1
             LOG.info(
@@ -2667,7 +2697,8 @@ class WorkerService:
         if self.enhancer is None:
             raise CommandError(95, "Face enhancement is disabled")
         req_url = str(body.get("reqUrl") or "")
-        query = dict(parse_qsl(urlsplit(req_url).query))
+        req_parts = urlsplit(req_url)
+        query = dict(parse_qsl(req_parts.query))
         kind = str(body.get("type") or query.get("type") or "").strip().lower()
         if kind != "face":
             # Protect's /image/enhanced route only stores type === "face"; skip anything else.
@@ -2677,12 +2708,27 @@ class WorkerService:
             raise CommandError(22, "enhanceImage requires smartDetectObject")
         if not req_url:
             raise CommandError(22, "enhanceImage requires reqUrl")
-        camera = str(body.get("camera") or query.get("camera") or "").strip()
+        camera = str(
+            body.get("camera")
+            or body.get("cameraId")
+            or query.get("camera")
+            or query.get("cameraId")
+            or ""
+        ).strip()
         try:
             res_url = self._resolve_controller_url(str(body.get("resUrl") or ENHANCE_RES_PATH))
             self._resolve_controller_url(req_url)
         except ValueError as exc:
             raise CommandError(22, str(exc)) from exc
+        if LOG.isEnabledFor(logging.DEBUG):
+            LOG.debug(
+                "enhanceImage payload keys=%s camera=%r object=%r req=%s res=%s",
+                sorted(body),
+                camera,
+                obj_id,
+                req_parts.path,
+                urlsplit(res_url).path,
+            )
         payload = {**body, "type": "face", "camera": camera, "smartDetectObject": obj_id}
         return _QueuedJob(
             priority=_PRIORITY_ORDER["enhanceImage"],
@@ -2694,10 +2740,26 @@ class WorkerService:
             deadline=now + _ENHANCE_BUDGET_SECONDS,
         )
 
+    @property
+    def _retain_event_captions(self) -> bool:
+        return self.config.vision.process_past_deadline and self.vision.enabled
+
     def _take_job(self) -> tuple[_QueuedJob, bool] | None:
         """Pop the next runnable job: live first; retroactive only when no live job waits."""
         if not self._queue.empty():
-            return self._queue.get_nowait(), False
+            # Leave excess captions queued so an on-demand job can claim the next
+            # vision slot instead of waiting behind captions already on the semaphore.
+            job = self._queue.get_runnable(
+                allow_captions=(
+                    self._active_captions < max(1, self.config.vision.max_concurrency)
+                    or not self._retain_event_captions
+                )
+            )
+            if job is None:
+                return None
+            if self._queue.empty():
+                self._live_queue_empty.set()
+            return job, False
         if self.retro_active < self._retro_concurrency and not self._retro_queue.empty():
             return self._retro_queue.get_nowait(), True
         return None
@@ -2714,18 +2776,31 @@ class WorkerService:
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
+            is_caption = job.operation in _CAPTION_OPERATIONS
+            if is_caption:
+                self._active_captions += 1
             category = _job_category(job.operation)
             self._queued_by_category[category] = max(0, self._queued_by_category[category] - 1)
             self._active_by_category[category] += 1
             self.active += 1
             if is_retro:
                 self.retro_active += 1
-                job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S
             else:
                 self.live_active += 1
             ok = False
             try:
+                if is_retro:
+                    grace = 0.0
+                    if self._retro_embed_batch:
+                        max_images = max(0, int(self.config.embeddings.max_objects_per_event))
+                        max_batches = math.ceil(max_images / self._retro_embed_batch)
+                        grace = max_batches * _MACOS_RETRO_FOREGROUND_WAIT_S
+                    job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S + grace
                 remaining = job.deadline - time.monotonic()
+                # The Protect delivery window includes queue and VLM semaphore waits.
+                # Give retained event captions an independent, bounded worker lifetime.
+                if job.operation in _EVENT_CAPTIONS and self._retain_event_captions:
+                    remaining = _LOCAL_CAPTION_BUDGET_S
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)
                     LOG.warning(
@@ -2760,6 +2835,9 @@ class WorkerService:
                     _format_exc(exc),
                 )
             finally:
+                if is_caption:
+                    self._active_captions -= 1
+                    self._work_ready.set()
                 self.active -= 1
                 self._op_counts[job.operation] -= 1
                 if self._op_counts[job.operation] <= 0:
@@ -2956,6 +3034,19 @@ class WorkerService:
                     if 200 <= resp.status < 300:
                         return
                     text = (await resp.text())[:200]
+                    if LOG.isEnabledFor(logging.DEBUG):
+                        LOG.debug(
+                            "RAM callback HTTP %d %s (path=%s ram=%dB extras=%s images=%d "
+                            "resp_ct=%r body=%r)",
+                            resp.status,
+                            resp.reason,
+                            urlsplit(url).path,
+                            len(ram_bytes),
+                            {name: len(part_bytes) for name, part_bytes in extra_bytes},
+                            len(images or ()),
+                            resp.headers.get("Content-Type"),
+                            text,
+                        )
                     err = RuntimeError(f"RAM callback HTTP {resp.status}: {text}")
                     if resp.status < 500 and resp.status != 429:
                         raise err
@@ -2966,6 +3057,31 @@ class WorkerService:
                 LOG.warning("Transient RAM callback failure (attempt %d/%d): %s", attempt, len(retry_delays), last_err)
         assert last_err is not None
         raise last_err
+
+    async def _deliver_event_caption(
+        self, job: _QueuedJob, callback: Awaitable[None]
+    ) -> bool:
+        if not self._retain_event_captions:
+            await callback
+            return True
+
+        # A controller may still accept late vectors. Bound the extra time spent on
+        # delivery so an unresponsive controller doesn't hold up local history.
+        remaining = max(0.0, job.deadline - time.monotonic())
+        try:
+            async with asyncio.timeout(remaining + _LATE_CALLBACK_GRACE_S):
+                await callback
+        except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+            if time.monotonic() < job.deadline:
+                raise
+            LOG.warning(
+                "Protect callback failed past deadline for event=%s; retaining caption locally: %s",
+                job.payload["event"], _format_exc(exc),
+            )
+            return False
+        if time.monotonic() >= job.deadline:
+            LOG.info("Protect accepted late caption callback for event=%s", job.payload["event"])
+        return True
 
     async def _post_json_callback(self, url: str, payload: dict[str, Any]) -> None:
         assert self._session is not None
@@ -2986,6 +3102,18 @@ class WorkerService:
                     if 200 <= resp.status < 300:
                         return
                     text = (await resp.text())[:200]
+                    if LOG.isEnabledFor(logging.DEBUG):
+                        LOG.debug(
+                            "JSON callback HTTP %d %s (path=%s bytes=%d keys=%s "
+                            "resp_ct=%r body=%r)",
+                            resp.status,
+                            resp.reason,
+                            urlsplit(url).path,
+                            len(body),
+                            sorted(payload),
+                            resp.headers.get("Content-Type"),
+                            text,
+                        )
                     err = RuntimeError(f"JSON callback HTTP {resp.status}: {text}")
                     if resp.status < 500 and resp.status != 429:
                         raise err
@@ -3008,9 +3136,12 @@ class WorkerService:
             if delay > 0:
                 await asyncio.sleep(delay)
             form = aiohttp.FormData()
-            form.add_field("camera", camera)
-            form.add_field("type", "face")
-            form.add_field("smartDetectObject", obj_id)
+            # Protect's multipartParser checks part Content-Type strictly against "text/plain";
+            # aiohttp's default for str fields is "text/plain; charset=utf-8", which causes
+            # Protect to drop the text fields and reject the upload with an empty HTTP 400.
+            form.add_field("camera", camera, content_type="text/plain")
+            form.add_field("type", "face", content_type="text/plain")
+            form.add_field("smartDetectObject", obj_id, content_type="text/plain")
             form.add_field("file", jpeg, filename="enhanced.jpg", content_type="image/jpeg")
             try:
                 async with self._session.post(
@@ -3019,6 +3150,19 @@ class WorkerService:
                     if 200 <= resp.status < 300:
                         return
                     text = (await resp.text())[:200]
+                    if LOG.isEnabledFor(logging.DEBUG):
+                        LOG.debug(
+                            "Enhanced image callback HTTP %d %s (path=%s camera=%r object=%r "
+                            "jpeg=%dB resp_ct=%r body=%r)",
+                            resp.status,
+                            resp.reason,
+                            urlsplit(url).path,
+                            camera,
+                            obj_id,
+                            len(jpeg),
+                            resp.headers.get("Content-Type"),
+                            text,
+                        )
                     err = RuntimeError(f"Enhanced image callback HTTP {resp.status}: {text}")
                     if resp.status < 500 and resp.status != 429:
                         raise err
@@ -3679,7 +3823,10 @@ class WorkerService:
         wildlife_by_crop = reconciled_wildlife.by_crop
 
         # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
+        # An explicitly empty scene can still mention "person" in a negation or carry a person ROI.
+        exclude_tags = ("person",) if vlm_result.subjects == [] else ()
         scene_ram_tags = self.vocab.map_event_tags(
+            exclude_tags=exclude_tags,
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
@@ -3721,6 +3868,7 @@ class WorkerService:
                     emb = [round(v, 6) for v in vec]
                     obj_attrs = _filter_attributes_for_object(vlm_result.attributes, kind)
                     obj_tags = self.vocab.map_event_tags(
+                        exclude_tags=exclude_tags,
                         candidate_tags=vlm_result.tags if single_class_scene else None,
                         attributes=obj_attrs,
                         description=vlm_result.description if single_class_scene else "",
@@ -3836,14 +3984,18 @@ class WorkerService:
             if lpr_images:
                 extra_parts["lpr"] = lpr_payload
                 snapshot_images.extend(lpr_images)
-                self.lpr_uploads += 1
 
         if extra_parts:
-            await self._post_ram_callback(
+            callback = self._post_ram_callback(
                 job.res_url, ram_payload, images=snapshot_images, extra_json_parts=extra_parts
             )
         else:
-            await self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
+            callback = self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
+        delivered = await self._deliver_event_caption(job, callback)
+        if not delivered:
+            indexed_objects = 0
+        elif "lpr" in extra_parts:
+            self.lpr_uploads += 1
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]
@@ -3875,6 +4027,7 @@ class WorkerService:
             "faces": face_result.to_dict() if face_result else None,
             "plates": plate_result.to_dict() if plate_result else None,
             "indexedObjects": indexed_objects,
+            "protectCallbackDelivered": delivered,
             "elapsedMs": total_ms,
         }
         if wildlife_species:
@@ -4053,7 +4206,9 @@ class WorkerService:
             "preProcessMs": 0,
             "timeElapsedMs": elapsed_ms,
         }
-        await self._post_ram_callback(job.res_url, payload)
+        delivered = await self._deliver_event_caption(
+            job, self._post_ram_callback(job.res_url, payload)
+        )
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
@@ -4061,6 +4216,7 @@ class WorkerService:
             {
                 "kind": "caption",
                 "subtype": "image",
+                "protectCallbackDelivered": delivered,
                 "cameraId": camera_id,
                 "cameraName": self._camera_label(camera_id),
                 "eventId": event_id,
@@ -4115,6 +4271,27 @@ class WorkerService:
             return None
         return data
 
+    async def _embed_retro_thumbnails(self, images: list[bytes]) -> list[list[float] | None]:
+        if self._retro_embed_batch is None:
+            return await self._embed_thumbnails(images)
+
+        vectors: list[list[float] | None] = []
+        for start in range(0, len(images), self._retro_embed_batch):
+            try:
+                async with asyncio.timeout(_MACOS_RETRO_FOREGROUND_WAIT_S):
+                    while True:
+                        await self._live_queue_empty.wait()
+                        if self.wait_for_live_detection is not None:
+                            await self.wait_for_live_detection()
+                        if self._live_queue_empty.is_set():
+                            break
+            except TimeoutError:
+                # Sustained camera activity must not stall the historical event forever.
+                pass
+            batch = images[start : start + self._retro_embed_batch]
+            vectors.extend(await self._embed_thumbnails(batch))
+        return vectors
+
     async def _embed_thumbnails(self, images: list[bytes]) -> list[list[float] | None]:
         """Whole-image CLIP vectors, batched when the embedder supports it; None = unusable."""
         batch_fn = getattr(self.embedder, "embed_images_batch", None)
@@ -4149,7 +4326,7 @@ class WorkerService:
     async def _run_index_images(self, job: _QueuedJob) -> None:
         """Retroactive Find Anything indexing of one historical event (ramType=multipleImages).
 
-        Every usable thumbnail is fetched (in parallel) and embedded in one batched CLIP pass.
+        Every usable thumbnail is fetched in parallel and embedded in CLIP batches.
         Missing, pruned (404/410) or corrupt thumbnails are skipped individually, and the
         success callback is always posted, since Protect closes the task only on that callback.
         """
@@ -4210,7 +4387,7 @@ class WorkerService:
         pre_ms = round((time.monotonic() - t_pre) * 1000)
 
         t_infer = time.monotonic()
-        vectors = await self._embed_thumbnails([data for _c, data in ready]) if ready else []
+        vectors = await self._embed_retro_thumbnails([data for _c, data in ready]) if ready else []
         thumb_tags: list[dict[str, Any]] = []
         for ((_url, tracker, key_ms, entry), _data), vec in zip(ready, vectors, strict=True):
             if vec is None:

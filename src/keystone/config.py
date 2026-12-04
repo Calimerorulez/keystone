@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
-import shutil
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
+from .homebrew import resolve_tool
+from .peer_networks import normalize_trusted_peers
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -42,6 +44,10 @@ def normalize_mac(mac: str) -> str:
     return cleaned
 
 
+CONTROL_PROFILES = ("device-service", "ucp4")
+PROTECT_API_PORT = 443
+
+
 @dataclass
 class ControllerConfig:
     host: str = "192.168.1.1"
@@ -52,10 +58,14 @@ class ControllerConfig:
     control_fingerprint: str = ""
     search_fingerprint: str = ""
     auto_pin_tls: bool = True  # Trust-on-first-use if fingerprint not pinned yet
+    trusted_peers: list[str] = field(default_factory=list)
+    api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
+    api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
 
 
 @dataclass
 class DeviceConfig:
+    enabled: bool = True  # Set false for standalone AI-Port-only instances (no AI Key or PostgreSQL)
     hostname: str = DEFAULT_HOSTNAME
     model: str = "UP-AI-KEY"
     sysid: str = "0xa5f0"
@@ -67,38 +77,62 @@ class DeviceConfig:
     mgmt_use_tls: bool = True
     discovery_enabled: bool = True
     discovery_port: int = 10001
+    discovery_controller_port: int = 0  # Optional cross-VLAN Protect UDP discovery port (from ss -ulpn)
     username: str = "ubnt"
     password: str = "ubnt"  # Factory enrollment password; Protect rotates on adoption
     sync_postgres_password: bool = False  # Sync rotated password to local PG 'unifi-protect' role
+    psql_path: str = ""  # Optional override for the PostgreSQL client executable
     postgres_admin_url: str = ""  # Optional libpq DSN for psql sync (e.g. Docker Compose pgvector)
 
 
 @dataclass
 class VisionConfig:
-    provider: str = "ollama"  # "ollama", "openai", "anthropic", "disabled"
+    provider: str = "ollama"  # "ollama", "openai", "openai-compatible", "anthropic", "disabled"
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen3.5:9b"
     api_key: str = ""
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
     max_tokens: int = 220
+    reasoning_max_tokens: int = 2048  # Retry budget when reasoning uses up max_tokens (0 disables)
     num_ctx: int = 4096
     max_image_side: int = 960
     max_frames: int = 3
     frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
     max_concurrency: int = 1
+    process_past_deadline: bool = True
     custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
     cross_camera_relaxed_similarity: float = 0.35  # Cross-view / lighting-shift floor for VLM-verified context
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    reasoning_first: bool = False
+
+    @property
+    def captions_enabled(self) -> bool:
+        return self.provider.lower() != "disabled" and bool(self.model)
+
+    def resolved_api_key(self) -> str:
+        key = str(self.api_key)
+        if not key.startswith("${"):
+            return key
+        ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
+        if not ref:
+            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
+        name = ref.group(1)
+        value = os.environ.get(name, "")
+        if not value.strip():
+            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
+        return value
 
 
 @dataclass
 class AccelerationConfig:
-    """Hardware acceleration for ONNX Runtime (OpenVINO) and AI Port FFmpeg decode (VA-API)."""
+    """Hardware acceleration for ONNX inference and AI Port video decode."""
 
-    provider: str = "auto"  # "auto" | "cpu" | "openvino"
+    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda" | "migraphx"
+    cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
@@ -106,7 +140,12 @@ class AccelerationConfig:
     # buffers bypass Intel NEO's 16 MiB device USM pool, preventing xe CCS page-fault
     # CAT errors on Intel Xe2/Xe3 GPUs. Ignored on CPU/NPU-only configs.
     openvino_gpu_large_allocations: bool = True
-    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi"
+    coreml_compute_units: str = "CPUAndNeuralEngine"
+    coreml_model_format: str = "MLProgram"
+    coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
+    migraphx_precision: str = "FP32"  # "FP16" | "FP32"
+    migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
+    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi" | "videotoolbox"
     ffmpeg_device: str = "/dev/dri/renderD128"
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
@@ -131,6 +170,8 @@ class EmbeddingsConfig:
     hf_repo: str = "Xenova/clip-vit-large-patch14"
     # CLIP ONNX weights: fp32 (default) | int8 (recommended for 2-4 GiB hosts) | fp16 | uint8 | q4 | q4f16
     quantization: str = "fp32"
+    coreai_vision_model: str = ""  # Optional ViT-L/14 .aimodel package on Apple Silicon
+    coreai_python: str = ""  # Optional separate Python environment with coreai-core
     lazy_text_model: bool = True  # Load the CLIP text encoder on the first text query, not at startup
     text_model_idle_unload_seconds: int = 0  # >0 unloads the idle text encoder again (lazy mode only)
     threads: int = 4
@@ -293,6 +334,8 @@ class AiPortConfig:
     sysid: str = "0xa5f5"
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank
+    bind_host: str = ""  # Optional dedicated bind IP for :443 (defaults to device.bind_host)
+    advertise_ip: str = ""  # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
     mgmt_port: int = 443
     mgmt_use_tls: bool = True
     username: str = "ubnt"
@@ -370,16 +413,38 @@ class Config:
     max_queue_size: int = 64
     search: SearchConfig = field(default_factory=SearchConfig)
 
+    @property
+    def effective_aiport_bind_host(self) -> str:
+        """Bind address for the AI Port HTTPS listener (falls back to device.bind_host)."""
+        return (self.aiport.bind_host or self.device.bind_host).strip()
+
+    @property
+    def effective_aiport_advertise_ip(self) -> str:
+        """LAN IP advertised to Protect for the AI Port (falls back to device.advertise_ip)."""
+        return (self.aiport.advertise_ip or self.device.advertise_ip).strip()
+
     def resolve_defaults(self) -> Config:
+        if isinstance(self.device.enabled, str):
+            self.device.enabled = _as_bool(self.device.enabled)
+        if isinstance(self.aiport.enabled, str):
+            self.aiport.enabled = _as_bool(self.aiport.enabled)
+        if not self.device.enabled and not self.aiport.enabled:
+            raise ValueError("At least one of device.enabled or aiport.enabled must be true")
         self.state_dir = Path(self.state_dir).expanduser().resolve()
         if not self.ffmpeg_path:
-            self.ffmpeg_path = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+            self.ffmpeg_path = resolve_tool("ffmpeg") or "/usr/bin/ffmpeg"
         if not self.device.advertise_ip:
             self.device.advertise_ip = detect_local_ip(self.controller.host)
         if self.device.mac:
             self.device.mac = normalize_mac(self.device.mac)
         if self.aiport.mac:
             self.aiport.mac = normalize_mac(self.aiport.mac)
+        disc_ctrl_port = int(self.device.discovery_controller_port or 0)
+        if not 0 <= disc_ctrl_port <= 65535:
+            raise ValueError(
+                f"device.discovery_controller_port must be between 0 and 65535 (got {disc_ctrl_port})"
+            )
+        self.device.discovery_controller_port = disc_ctrl_port
         if not self.aiport.detector_model_dir:
             self.aiport.detector_model_dir = str(self.state_dir / "models" / "yolox")
         if not self.aiport.audio_vad_model_dir:
@@ -398,6 +463,7 @@ class Config:
             self.enhance.model_dir = str(self.state_dir / "models" / "gfpgan")
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
+        self.validate_controller()
         self.validate_acceleration()
         self.validate_vision()
         self.validate_search()
@@ -409,6 +475,20 @@ class Config:
         if not self.stt.model_dir and self.stt.backend == "onnx":
             self.stt.model_dir = str(self.state_dir / "models" / self.stt.model)
         return self
+
+    def validate_controller(self) -> None:
+        """Normalize and validate controller.* settings."""
+        profile = (self.controller.control_profile or "device-service").strip().lower()
+        if profile not in CONTROL_PROFILES:
+            raise ValueError(
+                f"controller.control_profile must be one of {CONTROL_PROFILES} "
+                f"(got {self.controller.control_profile!r})"
+            )
+        self.controller.control_profile = profile
+        try:
+            self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
+        except ValueError as exc:
+            raise ValueError(f"controller.trusted_peers: {exc}") from exc
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -467,6 +547,14 @@ class Config:
         from .embedder import normalize_quantization
 
         self.embeddings.quantization = normalize_quantization(self.embeddings.quantization)
+        coreai_model = str(self.embeddings.coreai_vision_model or "").strip()
+        self.embeddings.coreai_vision_model = (
+            str(Path(coreai_model).expanduser().resolve()) if coreai_model else ""
+        )
+        coreai_python = str(self.embeddings.coreai_python or "").strip()
+        self.embeddings.coreai_python = (
+            str(Path(coreai_python).expanduser().absolute()) if coreai_python else ""
+        )
         if isinstance(self.embeddings.lazy_text_model, str):
             self.embeddings.lazy_text_model = _as_bool(self.embeddings.lazy_text_model)
         idle = int(self.embeddings.text_model_idle_unload_seconds or 0)
@@ -596,6 +684,9 @@ class Config:
     def validate_acceleration(self) -> None:
         """Normalize and validate acceleration.* (raises ValueError on invalid values)."""
         from .ort_runtime import (
+            COREML_COMPUTE_UNITS,
+            COREML_MODEL_FORMATS,
+            MIGRAPHX_PRECISIONS,
             normalize_accel_provider,
             normalize_ffmpeg_hwaccel,
             normalize_openvino_precision,
@@ -603,6 +694,11 @@ class Config:
 
         acc = self.acceleration
         acc.provider = normalize_accel_provider(acc.provider)
+        if not isinstance(acc.cpu_models, list) or any(
+            not isinstance(label, str) or not label.strip() for label in acc.cpu_models
+        ):
+            raise ValueError("acceleration.cpu_models must be a list of model labels")
+        acc.cpu_models = [label.strip() for label in acc.cpu_models]
         acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
         acc.openvino_gpu_large_allocations = (
@@ -610,6 +706,26 @@ class Config:
             if isinstance(acc.openvino_gpu_large_allocations, str)
             else bool(acc.openvino_gpu_large_allocations)
         )
+        for field_name, choices in (
+            ("coreml_compute_units", COREML_COMPUTE_UNITS),
+            ("coreml_model_format", COREML_MODEL_FORMATS),
+            ("migraphx_precision", MIGRAPHX_PRECISIONS),
+        ):
+            value = str(getattr(acc, field_name) or choices[0]).strip()
+            normalized = next((choice for choice in choices if choice.lower() == value.lower()), None)
+            if normalized is None:
+                raise ValueError(f"acceleration.{field_name} must be one of {choices} (got {value!r})")
+            setattr(acc, field_name, normalized)
+        for field_name, default_dir in (
+            ("coreml_cache_dir", "coreml_cache"),
+            ("migraphx_cache_dir", "migraphx_cache"),
+        ):
+            cache_dir = str(getattr(acc, field_name) or "").strip()
+            setattr(
+                acc,
+                field_name,
+                str(Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / default_dir),
+            )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
         acc.restart_on_gpu_loss = (
@@ -676,11 +792,16 @@ class Config:
         return base_url, model
 
     def validate_vision(self) -> None:
-        """Normalize and validate vision.* layout and cross-camera settings."""
+        """Normalize and validate vision.* layout, token budget and cross-camera settings."""
         from .vlm import normalize_frame_layout
 
+        if isinstance(self.vision.process_past_deadline, str):
+            self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
+        if isinstance(self.vision.reasoning_first, str):
+            self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
+        self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
         if not 0.0 <= self.vision.cross_camera_min_similarity <= 1.0:
             raise ValueError("vision.cross_camera_min_similarity must be between 0.0 and 1.0")
@@ -774,10 +895,10 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 setattr(obj, key, value)
 
 
-def load_config(config_path: str | Path | None = None) -> Config:
+def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:
     """Load config from YAML file (if present) and overlay environment variables."""
     cfg = Config()
-    path_str = str(config_path) if config_path else os.environ.get(env_var("CONFIG"), "")
+    path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
     if path_str:
         path = Path(path_str).expanduser()
         if not path.is_file():
@@ -785,7 +906,13 @@ def load_config(config_path: str | Path | None = None) -> Config:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, dict):
             raise ValueError(f"Config file must be a YAML mapping: {path}")
+        vision = raw.get("vision")
+        if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
+            raise ValueError("vision.extra_body must be a mapping")
         _merge_dict(cfg, raw)
+
+    if not use_env:
+        return cfg.resolve_defaults()
 
     # Environment variable overrides (all keyed through brand.env_var)
     env_map: list[tuple[str, Any, str, Any]] = [
@@ -793,26 +920,34 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("FFMPEG_PATH", cfg, "ffmpeg_path", str),
         ("LOG_LEVEL", cfg, "log_level", str),
         ("CONTROLLER_HOST", cfg.controller, "host", str),
+        ("CONTROLLER_TRUSTED_PEERS", cfg.controller, "trusted_peers", str),
         ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
         ("CONTROLLER_SEARCH_PORT", cfg.controller, "search_port", int),
         ("CONTROLLER_MEDIA_PORT", cfg.controller, "media_port", int),
         ("CONTROLLER_PROFILE", cfg.controller, "control_profile", str),
         ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
+        ("CONTROLLER_API_KEY", cfg.controller, "api_key", str),
+        ("CONTROLLER_API_FINGERPRINT", cfg.controller, "api_fingerprint", str),
         ("CONTROLLER_AUTO_PIN_TLS", cfg.controller, "auto_pin_tls", _as_bool),
+        ("DEVICE_ENABLED", cfg.device, "enabled", _as_bool),
         ("DEVICE_HOSTNAME", cfg.device, "hostname", str),
         ("DEVICE_MAC", cfg.device, "mac", str),
         ("DEVICE_ADVERTISE_IP", cfg.device, "advertise_ip", str),
         ("DEVICE_BIND_HOST", cfg.device, "bind_host", str),
         ("DEVICE_MGMT_PORT", cfg.device, "mgmt_port", int),
         ("DEVICE_DISCOVERY_ENABLED", cfg.device, "discovery_enabled", _as_bool),
+        ("DEVICE_DISCOVERY_CONTROLLER_PORT", cfg.device, "discovery_controller_port", int),
         ("DEVICE_USERNAME", cfg.device, "username", str),
         ("DEVICE_PASSWORD", cfg.device, "password", str),
         ("DEVICE_SYNC_POSTGRES_PASSWORD", cfg.device, "sync_postgres_password", _as_bool),
+        ("DEVICE_PSQL_PATH", cfg.device, "psql_path", str),
         ("DEVICE_POSTGRES_ADMIN_URL", cfg.device, "postgres_admin_url", str),
         ("AIPORT_ENABLED", cfg.aiport, "enabled", _as_bool),
         ("AIPORT_HOSTNAME", cfg.aiport, "hostname", str),
         ("AIPORT_MAC", cfg.aiport, "mac", str),
+        ("AIPORT_BIND_HOST", cfg.aiport, "bind_host", str),
+        ("AIPORT_ADVERTISE_IP", cfg.aiport, "advertise_ip", str),
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
@@ -857,6 +992,7 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("VISION_API_KEY", cfg.vision, "api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
+        ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
@@ -869,9 +1005,15 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ),
         ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
+        ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
         ("ACCEL_OPENVINO_CACHE_DIR", cfg.acceleration, "openvino_cache_dir", str),
         ("ACCEL_PRECISION", cfg.acceleration, "openvino_precision", str),
+        ("ACCEL_COREML_COMPUTE_UNITS", cfg.acceleration, "coreml_compute_units", str),
+        ("ACCEL_COREML_MODEL_FORMAT", cfg.acceleration, "coreml_model_format", str),
+        ("ACCEL_COREML_CACHE_DIR", cfg.acceleration, "coreml_cache_dir", str),
+        ("ACCEL_MIGRAPHX_PRECISION", cfg.acceleration, "migraphx_precision", str),
+        ("ACCEL_MIGRAPHX_CACHE_DIR", cfg.acceleration, "migraphx_cache_dir", str),
         (
             "ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS",
             cfg.acceleration,
@@ -898,6 +1040,8 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("EMBEDDINGS_AUTO_DOWNLOAD", cfg.embeddings, "auto_download", _as_bool),
         ("EMBEDDINGS_THREADS", cfg.embeddings, "threads", int),
         ("EMBEDDINGS_QUANTIZATION", cfg.embeddings, "quantization", str),
+        ("EMBEDDINGS_COREAI_VISION_MODEL", cfg.embeddings, "coreai_vision_model", str),
+        ("EMBEDDINGS_COREAI_PYTHON", cfg.embeddings, "coreai_python", str),
         ("EMBEDDINGS_LAZY_TEXT_MODEL", cfg.embeddings, "lazy_text_model", _as_bool),
         (
             "EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS",

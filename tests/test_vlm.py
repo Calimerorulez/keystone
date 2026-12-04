@@ -1,16 +1,21 @@
-"""Tests for VLM compact prompts, non-empty attributes, and strip/hybrid frame layouts."""
+"""Tests for VLM prompts, output parsing, frame layouts, and provider requests."""
 
 from __future__ import annotations
 
 import base64
+import contextlib
+from collections.abc import AsyncIterator
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from PIL import Image
 
+from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, load_config
 from keystone.vlm import (
     _JSON_SCHEMA,
@@ -53,13 +58,41 @@ def test_vision_frame_layout_config_and_env(tmp_path: Path, monkeypatch: pytest.
         "vision:\n  frame_layout: hybrid\n",
         encoding="utf-8",
     )
-    assert load_config(yml).vision.frame_layout == "hybrid"
+    vision = load_config(yml).vision
+    assert vision.frame_layout == "hybrid"
+    assert vision.extra_body == {}
 
     monkeypatch.setenv("KEYSTONE_VISION_FRAME_LAYOUT", "strip")
     assert load_config(yml).vision.frame_layout == "strip"
 
     with pytest.raises(ValueError, match="vision.frame_layout"):
         normalize_frame_layout("collage")
+
+
+def test_vision_extra_body_config(tmp_path: Path):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"state_dir: {tmp_path}\n"
+        "device:\n  advertise_ip: 192.0.2.10\n"
+        "vision:\n  provider: openai-compatible\n  extra_body:\n"
+        "    chat_template_kwargs: {enable_thinking: false}\n"
+        "    reasoning_effort: none\n"
+        "    response_format: null\n",
+        encoding="utf-8",
+    )
+    assert load_config(yml).vision.extra_body == {
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_effort": "none",
+        "response_format": None,
+    }
+
+
+@pytest.mark.parametrize("value", ["[]", "false", "0", "'invalid'", "null"])
+def test_vision_extra_body_requires_mapping(tmp_path: Path, value: str):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(f"vision:\n  extra_body: {value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"vision\.extra_body must be a mapping"):
+        load_config(yml)
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +170,51 @@ def test_compact_prompt_rules_and_schema_compatibility():
         '{"description":"Deer on driveway.","tags":["deer"],"subjects":["deer"]}'
     )
     assert invalid_subjects.subjects is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        '<think>{"description":"This is the draft."}</think>',
+        "<think>First line.\nSecond line.</think>\n",
+        "<THINK>First block.</ThInK><think>Another block.</think>\n",
+    ],
+)
+@pytest.mark.parametrize("fenced", [False, True])
+def test_parse_vision_output_with_optional_thinking(prefix: str, fenced: bool):
+    answer = '{"description":"Dog crosses the driveway.","tags":["Dog"]}'
+    if fenced:
+        answer = f"```json\n{answer}\n```"
+    result = parse_vision_output(prefix + answer)
+    assert result.description == "Dog crosses the driveway."
+    assert result.tags == ["dog"]
+
+
+def test_parse_vision_output_plain_text_after_thinking():
+    result = parse_vision_output("<think>Check the frames.</think>\nDog crosses\n the driveway.")
+    assert result.description == "Dog crosses the driveway."
+    assert result.tags == []
+
+
+def test_parse_vision_output_preserves_literal_think_in_valid_json():
+    result = parse_vision_output('{"description":"A sign reads <think>.","tags":["sign"]}')
+    assert result.description == "A sign reads <think>."
+    assert result.tags == ["sign"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        " ",
+        '<think>Partial thought.\n{"description":"Unfinished draft."}',
+        "<think>Only reasoning.</think>\n",
+        "```\n<think>Truncated inside a fence.",
+    ],
+)
+def test_parse_vision_output_requires_content_after_stripping_thinking(output: str):
+    with pytest.raises(ValueError, match="^Vision model returned empty output$"):
+        parse_vision_output(output)
 
 
 # ---------------------------------------------------------------------------
@@ -245,3 +323,468 @@ async def test_vision_client_frame_layouts(monkeypatch: pytest.MonkeyPatch):
     await c_hyb.describe([f1, f2, f3], summary_only=True)
     assert len(captured[-1]["b64_images"]) == 1
     assert _decode_b64_image(captured[-1]["b64_images"][0]).size == (640, 360)
+
+
+_DEFAULT_ANSWER = "<think>Check the frames.</think>Dog crosses the driveway."
+Reply = int | dict[str, Any] | tuple[int, dict[str, Any]]
+
+
+@contextlib.asynccontextmanager
+async def _vision_server(
+    provider: str, route: str, base_path: str, default_reply: dict[str, Any]
+) -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
+    # Queued replies: an HTTP error status, a body to return with 200, or (status, body).
+    replies: list[Reply] = []
+    payloads: list[dict[str, Any]] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        payloads.append(await request.json())
+        reply = replies.pop(0) if replies else 200
+        if reply == 200:
+            reply = default_reply
+        if isinstance(reply, dict):
+            return web.json_response(reply)
+        if isinstance(reply, tuple):
+            return web.json_response(reply[1], status=reply[0])
+        return web.Response(status=reply, text="Request rejected")
+
+    app = web.Application()
+    app.router.add_post(route, handler)
+    async with TestServer(app) as server:
+        client = VisionClient(VisionConfig(provider=provider, base_url=str(server.make_url(base_path))))
+        try:
+            yield client, replies, payloads
+        finally:
+            await client.close()
+
+
+_SERVERS = {
+    "openai": (
+        "openai-compatible",
+        "/v1/chat/completions",
+        "/v1",
+        {"choices": [{"message": {"content": _DEFAULT_ANSWER}}]},
+    ),
+    "ollama": (
+        "ollama",
+        "/api/chat",
+        "",
+        {"message": {"content": _DEFAULT_ANSWER}, "done": True, "done_reason": "stop"},
+    ),
+    "anthropic": (
+        "anthropic",
+        "/v1/messages",
+        "",
+        {"content": [{"type": "text", "text": "Dog crosses the driveway."}], "stop_reason": "end_turn"},
+    ),
+}
+
+
+@pytest.fixture
+async def openai_server() -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
+    async with _vision_server(*_SERVERS["openai"]) as server:
+        yield server
+
+
+@pytest.fixture
+async def vision_server(request) -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
+    async with _vision_server(*_SERVERS[request.param]) as server:
+        yield server
+
+
+@pytest.mark.parametrize("status", [400, 422])
+@pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
+async def test_openai_retries_and_caches_response_format_rejection(openai_server, caplog, status, provider):
+    client, statuses, payloads = openai_server
+    client.config.provider = provider
+    statuses.append(status)
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    first, retry, next_request = payloads
+    assert first.pop("response_format") == {"type": "json_object"}
+    assert first == retry == next_request
+    assert caplog.messages.count(
+        f"OpenAI-compatible HTTP {status}; retrying without response_format"
+    ) == 1
+
+
+@pytest.mark.parametrize("status", [404, 429, 500])
+async def test_openai_does_not_retry_other_statuses(openai_server, status):
+    client, statuses, payloads = openai_server
+    statuses.append(status)
+
+    with pytest.raises(RuntimeError, match=f"OpenAI-compatible HTTP {status}: Request rejected"):
+        await client._call_openai("System", "User", ["aW1hZ2U="])
+    (request,) = payloads
+    assert request["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_vision_auth_failure_and_recovery(tmp_path, monkeypatch, status):
+    monkeypatch.setenv("CAPTION_KEY", "example-token")
+    monkeypatch.delenv("KEYSTONE_VISION_API_KEY", raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path}\n"
+        "vision:\n  provider: openai-compatible\n  api_key: ${CAPTION_KEY}\n"
+    )
+    cfg = load_config(path)
+    headers = []
+
+    async def handler(request):
+        headers.append(request.headers.get("Authorization"))
+        if len(headers) == 1:
+            return web.Response(status=status, text="rejected example-token")
+        return web.json_response(_completion({"content": "A dog."}))
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    async with TestServer(app) as server:
+        cfg.vision.base_url = str(server.make_url("/v1"))
+        runtime = KeystoneRuntime(cfg)
+        try:
+            images = [_jpeg((32, 32), (0, 0, 0))]
+            with pytest.raises(RuntimeError, match="check vision.api_key") as exc:
+                await runtime.vision.describe(images)
+            vision = runtime.get_status()["vision"]
+            assert vision["ready"] is False
+            assert vision["lastError"] == str(exc.value)
+            assert "example-token" not in str(vision)
+            assert cfg.vision.api_key == "${CAPTION_KEY}"
+            await runtime.vision.describe(images)
+            vision = runtime.get_status()["vision"]
+            assert vision["ready"] is True
+            assert vision["lastError"] is None
+            assert headers == ["Bearer example-token"] * 2
+        finally:
+            await runtime.vision.close()
+            runtime.history.close()
+
+
+@pytest.mark.parametrize("vision_server", ["ollama"], indirect=True)
+async def test_ollama_proxy_auth_failure_and_recovery(vision_server):
+    client, replies, _ = vision_server
+    replies.append(401)
+    images = [_jpeg((32, 32), (0, 0, 0))]
+    with pytest.raises(RuntimeError, match="Ollama HTTP 401") as exc:
+        await client.describe(images)
+    assert client.auth_error == str(exc.value)
+    await client.describe(images)
+    assert client.auth_error is None
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_missing_vision_api_key_reference_fails_at_startup(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("CAPTION_KEY", raising=False)
+    else:
+        monkeypatch.setenv("CAPTION_KEY", value)
+    with pytest.raises(ValueError, match=r"vision.api_key.*CAPTION_KEY"):
+        VisionClient(VisionConfig(provider="openai-compatible", api_key="${CAPTION_KEY}"))
+
+
+async def test_openai_raises_if_response_format_retry_is_rejected(openai_server):
+    client, statuses, payloads = openai_server
+    statuses.extend([400, 422, 200])
+
+    with pytest.raises(RuntimeError, match="OpenAI-compatible HTTP 422: Request rejected"):
+        await client._call_openai("System", "User", ["aW1hZ2U="])
+    # A failed retry must not permanently disable response_format for later jobs.
+    await client._call_openai("System", "User", ["aW1hZ2U="])
+    first, retry, next_request = payloads
+    assert "response_format" in first
+    assert "response_format" not in retry
+    assert next_request["response_format"] == {"type": "json_object"}
+
+
+async def test_openai_merges_extra_body_and_protects_model_and_messages(openai_server):
+    client, _, payloads = openai_server
+    client.config.model = "vision-model"
+    client.config.extra_body = {
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_effort": "none",
+        "temperature": 0.25,
+        "model": "other-model",
+        "messages": [],
+        "max_tokens": 999,
+        "stream": True,
+        "response_format": {"type": "text"},
+    }
+
+    await client._call_openai("System", "User", ["aW1hZ2U="], max_tokens=100)
+
+    (request,) = payloads
+    assert request["chat_template_kwargs"] == {"enable_thinking": False}
+    assert request["reasoning_effort"] == "none"
+    assert request["temperature"] == 0.25
+    assert request["response_format"] == {"type": "text"}
+    assert request["model"] == "vision-model"
+    assert request["max_tokens"] == 100
+    assert "stream" not in request
+    assert request["messages"] == [
+        {"role": "system", "content": "System"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "User"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,aW1hZ2U="}},
+            ],
+        },
+    ]
+
+
+async def test_openai_null_response_format_omits_field_without_retrying(openai_server):
+    client, statuses, payloads = openai_server
+    client.config.extra_body = {"response_format": None}
+    statuses.append(400)
+
+    with pytest.raises(RuntimeError, match="OpenAI-compatible HTTP 400: Request rejected"):
+        await client._call_openai("System", "User", ["aW1hZ2U="])
+    (request,) = payloads
+    assert "response_format" not in request
+
+
+def _completion(message: dict[str, Any], finish_reason: str = "stop", **extra: Any) -> dict[str, Any]:
+    return {"choices": [{"message": message, "finish_reason": finish_reason}], **extra}
+
+
+_REASONING_TRUNCATIONS = {
+    "reasoning_content": _completion({"content": "", "reasoning_content": "The dog"}, "length"),
+    "reasoning": _completion({"content": None, "reasoning": "The dog"}, "length"),
+    "reasoning_tokens": _completion(
+        {"content": ""},
+        "length",
+        usage={"completion_tokens": 220, "completion_tokens_details": {"reasoning_tokens": 220}},
+    ),
+    "thinking_part": _completion(
+        {"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "The dog"}]}]},
+        "length",
+    ),
+    "unclosed_think_tag": _completion({"content": "<think>The dog"}, "length"),
+}
+
+
+@pytest.mark.parametrize("truncation", list(_REASONING_TRUNCATIONS))
+async def test_openai_retries_reasoning_truncation_with_reasoning_budget(
+    openai_server, caplog, truncation
+):
+    client, replies, payloads = openai_server
+    replies.append(_REASONING_TRUNCATIONS[truncation])
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+    assert (await client.describe(images, summary_only=True)).description == "Dog crosses the driveway."
+    client.config.model = "other-model"
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 2048, 220]
+    assert caplog.messages.count(
+        "Vision model qwen3.5:9b spent max_tokens=220 on reasoning; retrying with 2048"
+    ) == 1
+
+
+async def test_openai_raises_clear_error_when_reasoning_exhausts_retry_budget(openai_server):
+    client, replies, payloads = openai_server
+    replies.extend([_REASONING_TRUNCATIONS["reasoning_content"]] * 2)
+
+    with pytest.raises(RuntimeError, match="spent its max_tokens=2048 budget on reasoning"):
+        await client.describe([_jpeg((32, 32), (0, 0, 0))])
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048]
+
+
+@pytest.mark.parametrize("summary_only", [True, False])
+async def test_reasoning_first_uses_configured_budget_on_first_image(openai_server, summary_only):
+    client, _, payloads = openai_server
+    client.config.reasoning_first = True
+    client.config.reasoning_max_tokens = 6144
+    await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=summary_only)
+    assert [p["max_tokens"] for p in payloads] == [6144]
+
+
+async def test_openai_reasoning_retry_can_be_disabled(openai_server):
+    client, replies, payloads = openai_server
+    client.config.reasoning_max_tokens = 0
+    replies.append(_REASONING_TRUNCATIONS["reasoning_content"])
+
+    with pytest.raises(RuntimeError, match="spent its max_tokens=220 budget on reasoning"):
+        await client.describe([_jpeg((32, 32), (0, 0, 0))])
+    assert len(payloads) == 1
+
+
+async def test_openai_does_not_retry_length_without_reasoning(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(_completion({"content": "Dog crosses the"}, "length"))
+
+    assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses the"
+    assert len(payloads) == 1
+
+
+async def test_openai_keeps_complete_answer_despite_reasoning_length(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(
+        _completion({"content": '{"description":"Dog crosses."}', "reasoning_content": "A dog"}, "length")
+    )
+
+    assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses."
+    assert len(payloads) == 1
+
+
+async def test_openai_rejected_reasoning_retry_keeps_original_budget(openai_server):
+    client, replies, payloads = openai_server
+    # The retry is rejected with and without response_format.
+    replies.extend([_REASONING_TRUNCATIONS["reasoning_content"], 400, 400])
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        await client.describe(images)
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 2048, 220]
+
+
+async def test_openai_raises_when_reasoning_retry_cuts_off_json(openai_server):
+    client, replies, payloads = openai_server
+    replies.extend(
+        [
+            _REASONING_TRUNCATIONS["reasoning_content"],
+            _completion({"content": '{"description":"Dog cr', "reasoning_content": "The dog"}, "length"),
+        ]
+    )
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    with pytest.raises(RuntimeError, match="spent its max_tokens=2048 budget on reasoning"):
+        await client.describe(images)
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 2048]
+
+
+async def test_openai_raises_when_answer_cuts_off_json_without_reasoning(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(_completion({"content": '```json\n{"description":"Dog cr'}, "length"))
+
+    with pytest.raises(RuntimeError, match="max_tokens=220 budget before finishing its answer"):
+        await client.describe([_jpeg((32, 32), (0, 0, 0))])
+    assert len(payloads) == 1
+
+
+async def test_openai_reads_text_parts_and_skips_thinking_parts(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(
+        _completion(
+            {
+                "content": [
+                    {"type": "thinking", "thinking": [{"type": "text", "text": "A dog?"}]},
+                    {"type": "text", "text": "Dog crosses "},
+                    {"type": "text", "text": "the driveway."},
+                ]
+            }
+        )
+    )
+
+    assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses the driveway."
+    assert len(payloads) == 1
+
+
+def _budget(payload: dict[str, Any]) -> int:
+    for key in ("max_tokens", "max_completion_tokens"):
+        if key in payload:
+            return payload[key]
+    return payload["options"]["num_predict"]
+
+
+def _rejected(param: str, message: str) -> tuple[int, dict[str, Any]]:
+    return 400, {"error": {"message": message, "type": "invalid_request_error", "param": param}}
+
+
+_MAX_TOKENS_REJECTED = _rejected(
+    "max_tokens",
+    "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+)
+_TEMPERATURE_REJECTED = _rejected(
+    "temperature", "Unsupported value: 'temperature' does not support 0 with this model."
+)
+
+
+async def test_openai_adopts_parameters_reasoning_models_require(openai_server, caplog):
+    client, replies, payloads = openai_server
+    replies.extend([_MAX_TOKENS_REJECTED, _TEMPERATURE_REJECTED])
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+    client.config.model = "other-model"
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [sorted(set(p) & {"max_tokens", "max_completion_tokens", "temperature"}) for p in payloads] == [
+        ["max_tokens", "temperature"],
+        ["max_completion_tokens", "temperature"],
+        ["max_completion_tokens"],
+        ["max_completion_tokens"],
+        ["max_tokens", "temperature"],
+    ]
+    assert all(p["response_format"] == {"type": "json_object"} for p in payloads)
+    assert caplog.messages.count("OpenAI-compatible HTTP 400; retrying with max_completion_tokens") == 1
+    assert caplog.messages.count("OpenAI-compatible HTTP 400; retrying with the default temperature") == 1
+
+
+async def test_openai_reasoning_retry_reapplies_learned_fixes(openai_server):
+    client, replies, payloads = openai_server
+    replies.extend(
+        [_MAX_TOKENS_REJECTED, _TEMPERATURE_REJECTED, 400, _REASONING_TRUNCATIONS["reasoning_tokens"]]
+    )
+
+    assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses the driveway."
+
+    assert [(_budget(p), sorted(set(p) - {"model", "messages"})) for p in payloads] == [
+        (220, ["max_tokens", "response_format", "temperature"]),
+        (220, ["max_completion_tokens", "response_format", "temperature"]),
+        (220, ["max_completion_tokens", "response_format"]),
+        (220, ["max_completion_tokens"]),
+        (2048, ["max_completion_tokens"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("vision_server", "cut_off"),
+    [
+        ("openai", lambda text: _completion({"content": text}, "length")),
+        ("ollama", lambda text: {"message": {"content": text}, "done": True, "done_reason": "length"}),
+        ("anthropic", lambda text: {"content": [{"type": "text", "text": text}], "stop_reason": "max_tokens"}),
+    ],
+    ids=["openai", "ollama", "anthropic"],
+    indirect=["vision_server"],
+)
+async def test_cut_off_json_raises_and_cut_off_text_is_kept(vision_server, cut_off):
+    client, replies, payloads = vision_server
+    replies.extend([cut_off('{"description":"Dog cr'), cut_off("Dog crosses the")])
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    with pytest.raises(RuntimeError, match="max_tokens=220 budget before finishing its answer"):
+        await client.describe(images)
+    assert (await client.describe(images)).description == "Dog crosses the"
+    assert len(payloads) == 2
+
+
+@pytest.mark.parametrize(
+    ("vision_server", "reply"),
+    [
+        ("ollama", {"message": {"content": "", "thinking": "The dog"}, "done_reason": "length"}),
+        ("ollama", {"message": {"content": "<think>The dog"}, "done_reason": "length"}),
+        ("anthropic", {"content": [{"type": "thinking", "thinking": "The dog"}], "stop_reason": "max_tokens"}),
+    ],
+    ids=["ollama-thinking", "ollama-think-tag", "anthropic-thinking"],
+    indirect=["vision_server"],
+)
+async def test_reasoning_cut_off_retries_on_every_provider(vision_server, reply):
+    client, replies, payloads = vision_server
+    replies.append(reply)
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [_budget(p) for p in payloads] == [220, 2048, 2048]

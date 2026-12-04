@@ -6,7 +6,7 @@ import base64
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -106,6 +106,7 @@ _SUMMARY_JSON_SCHEMA: dict[str, Any] = {
 }
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_THINK_RE = re.compile(r"<think>.*?(?:</think>|\Z)", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass
@@ -136,8 +137,9 @@ def build_focus_line(focus_objects: list[str] | None) -> str:
         return ""
     if "person" in kinds:
         return (
-            "Detected subject: person. Focus your description on the person(s) and their action "
-            "(even if small or partially visible in the background) rather than stationary vehicles or clutter."
+            "Check the frames for a possible person, including in the background. "
+            "If a person is visible, describe them and any visible action. "
+            "If nobody is visible, describe the scene and omit person tags."
         )
     if "animal" in kinds:
         return (
@@ -229,30 +231,47 @@ def make_frame_strip(
     return out.getvalue()
 
 
+def _strip_think_and_fences(text: str) -> str:
+    """Drop ``<think>`` blocks and Markdown code fences around a model answer."""
+    return _FENCE_RE.sub("", _THINK_RE.sub("", text).strip()).strip()
+
+
 def parse_vision_output(raw_text: str) -> VisionResult:
     """Parse structured JSON from VLM output, tolerating fenced JSON or plain text."""
-    text = (raw_text or "").strip()
-    if not text:
+    raw = (raw_text or "").strip()
+    if not raw:
         raise ValueError("Vision model returned empty output")
 
-    cleaned = _FENCE_RE.sub("", text).strip()
-    candidate = cleaned
-    if not candidate.startswith("{"):
-        start = candidate.find("{")
-        end = candidate.rfind("}")
-        if 0 <= start < end:
-            candidate = candidate[start : end + 1]
-
+    cleaned = _FENCE_RE.sub("", raw).strip()
     try:
-        parsed = json.loads(candidate)
+        direct = json.loads(cleaned)
     except ValueError:
-        # Graceful plain-text fallback
-        summary = " ".join(cleaned.split())[:240]
-        return VisionResult(description=summary)
+        direct = None
 
-    if not isinstance(parsed, dict):
-        summary = " ".join(cleaned.split())[:240]
-        return VisionResult(description=summary)
+    if isinstance(direct, dict):
+        parsed: Any = direct
+    else:
+        cleaned = _strip_think_and_fences(raw)
+        if not cleaned:
+            raise ValueError("Vision model returned empty output")
+
+        candidate = cleaned
+        if not candidate.startswith("{"):
+            start = candidate.find("{")
+            end = candidate.rfind("}")
+            if 0 <= start < end:
+                candidate = candidate[start : end + 1]
+
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            # Graceful plain-text fallback
+            summary = " ".join(cleaned.split())[:240]
+            return VisionResult(description=summary)
+
+        if not isinstance(parsed, dict):
+            summary = " ".join(cleaned.split())[:240]
+            return VisionResult(description=summary)
 
     desc = str(parsed.get("description") or "").strip()
     desc = " ".join(desc.split())[:300]
@@ -317,16 +336,125 @@ def parse_vision_output(raw_text: str) -> VisionResult:
     )
 
 
+def _answer_cut_off(text: str) -> bool:
+    """Whether a length-truncated answer is unusable: empty, or a JSON object that does not parse.
+
+    Truncated plain text stays usable, so plain-text captions keep working.
+    """
+    answer = _strip_think_and_fences(text)
+    if not answer.startswith("{"):
+        return not answer
+    try:
+        return not isinstance(json.loads(answer), dict)
+    except ValueError:
+        return True
+
+
+def _cut_off_kind(text: str, hit_limit: bool, reasoned: bool) -> str | None:
+    """Classify an answer the token limit stopped: ``None`` when it is still usable,
+    ``"reasoning"`` when the model was reasoning, otherwise ``"length"``."""
+    if not hit_limit or not _answer_cut_off(text):
+        return None
+    return "reasoning" if reasoned or _THINK_RE.search(text) else "length"
+
+
+def _openai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
+    """Return an OpenAI-style chat completion's answer text and its cut-off kind.
+
+    Reasoning models report their thoughts in ``reasoning_content``/``reasoning``,
+    as ``thinking`` content parts (e.g. Mistral Magistral), inline ``<think>`` tags,
+    or as ``reasoning_tokens`` usage, all of which count against the token limit.
+    """
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("OpenAI-compatible provider returned no choices")
+    choice = choices[0]
+    message = choice.get("message") or {}
+    content = message.get("content")
+    if isinstance(content, list):
+        parts = [part for part in content if isinstance(part, dict)]
+        text = "".join(str(part.get("text") or "") for part in parts if part.get("type") == "text")
+    else:
+        parts = []
+        text = str(content or "")
+    usage_details = (data.get("usage") or {}).get("completion_tokens_details") or {}
+    reasoned = (
+        any(part.get("type") in {"thinking", "reasoning"} for part in parts)
+        or bool(message.get("reasoning_content") or message.get("reasoning"))
+        or bool(usage_details.get("reasoning_tokens"))
+    )
+    return text, _cut_off_kind(text, choice.get("finish_reason") == "length", reasoned)
+
+
+def _ollama_answer(data: dict[str, Any]) -> tuple[str, str | None]:
+    """Return an Ollama chat response's answer text and its cut-off kind."""
+    message = data.get("message") or {}
+    text = str(message.get("content") or "")
+    return text, _cut_off_kind(text, data.get("done_reason") == "length", bool(message.get("thinking")))
+
+
+def _anthropic_answer(data: dict[str, Any]) -> tuple[str, str | None]:
+    """Return an Anthropic Messages response's answer text and its cut-off kind."""
+    blocks = [block for block in data.get("content") or [] if isinstance(block, dict)]
+    text = "\n".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text")
+    reasoned = any(block.get("type") in {"thinking", "redacted_thinking"} for block in blocks)
+    return text, _cut_off_kind(text, data.get("stop_reason") == "max_tokens", reasoned)
+
+
+def _use_max_completion_tokens(payload: dict[str, Any]) -> None:
+    if "max_tokens" in payload:
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+
+
+# Request changes an OpenAI-compatible server can ask for with a 400/422, as
+# (log text, change). Each change is safe to apply again to a payload it already changed. OpenAI reasoning models (o-series, GPT-5) reject ``max_tokens``
+# in favour of ``max_completion_tokens`` and only accept the default ``temperature``;
+# other servers may reject ``response_format`` without naming it.
+_OPENAI_FIXES: dict[str, tuple[str, Callable[[dict[str, Any]], None]]] = {
+    "max_completion_tokens": ("with max_completion_tokens", _use_max_completion_tokens),
+    "default_temperature": ("with the default temperature", lambda payload: payload.pop("temperature", None)),
+    "no_response_format": ("without response_format", lambda payload: payload.pop("response_format", None)),
+}
+
+
+def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
+    """Pick the request change from ``_OPENAI_FIXES`` that a rejection body asks for."""
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        error = None
+    if not isinstance(error, dict):
+        error = {}
+    param = error.get("param")
+    if "max_tokens" in payload and (
+        param == "max_tokens" or "max_completion_tokens" in str(error.get("message") or "")
+    ):
+        return "max_completion_tokens"
+    if param == "temperature" and "temperature" in payload:
+        return "default_temperature"
+    if "response_format" in payload:
+        return "no_response_format"
+    return None
+
+
 class VisionClient:
     """Async VLM client supporting Ollama, OpenAI-compatible, and Anthropic APIs."""
 
     def __init__(self, config: VisionConfig) -> None:
         self.config = config
+        self.auth_error: str | None = None
+        self._api_key = ""
+        if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
+            self._api_key = config.resolved_api_key()
         self._session: aiohttp.ClientSession | None = None
+        # Request changes each model's OpenAI-compatible server asked for (see _OPENAI_FIXES).
+        self._openai_fixes: dict[str, set[str]] = {}
+        # A retry that reached the backend confirms it accepts the larger budget.
+        self._reasoning_model: str | None = None
 
     @property
     def enabled(self) -> bool:
-        return self.config.provider.lower() != "disabled" and bool(self.config.model)
+        return self.config.captions_enabled
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -492,17 +620,14 @@ class VisionClient:
             "keep_alive": self.config.keep_alive,
             "options": {
                 "temperature": 0,
-                "num_predict": max_tokens or self.config.max_tokens,
                 "num_ctx": self.config.num_ctx,
             },
         }
-        session = await self._get_session()
-        async with session.post(url, json=payload) as resp:
-            if resp.status != 200:
-                body = (await resp.text())[:300]
-                raise RuntimeError(f"Ollama HTTP {resp.status}: {body}")
-            data = await resp.json()
-        return str((data.get("message") or {}).get("content") or "")
+        async def send(budget: int) -> tuple[str, str | None]:
+            payload["options"]["num_predict"] = budget
+            return _ollama_answer(await self._post_json("Ollama", url, payload))
+
+        return await self._complete(send, max_tokens or self.config.max_tokens)
 
     async def _call_openai(
         self,
@@ -520,28 +645,102 @@ class VisionClient:
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
             )
         headers: dict[str, str] = {}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
         payload: dict[str, Any] = {
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            **self.config.extra_body,
             "model": self.config.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
             ],
-            "max_tokens": max_tokens or self.config.max_tokens,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
         }
+        payload.pop("stream", None)
+        if payload["response_format"] is None:
+            payload.pop("response_format")
+
+        async def send(budget: int) -> tuple[str, str | None]:
+            payload["max_tokens"] = budget
+            for fix in self._openai_fixes.get(self.config.model, ()):
+                _OPENAI_FIXES[fix][1](payload)
+            return _openai_answer(await self._post_openai(url, payload, headers))
+
+        return await self._complete(send, max_tokens or self.config.max_tokens)
+
+    async def _complete(
+        self, send: Callable[[int], Awaitable[tuple[str, str | None]]], max_tokens: int
+    ) -> str:
+        """Send with ``max_tokens`` and return the answer, retrying once with
+        vision.reasoning_max_tokens when the model spent the budget on reasoning."""
+        reasoning_budget = self.config.reasoning_max_tokens
+        if self.config.reasoning_first or self._reasoning_model == self.config.model:
+            max_tokens = max(max_tokens, reasoning_budget)
+        text, cut_off = await send(max_tokens)
+        if cut_off == "reasoning" and max_tokens < reasoning_budget:
+            LOG.warning(
+                "Vision model %s spent max_tokens=%d on reasoning; retrying with %d",
+                self.config.model,
+                max_tokens,
+                reasoning_budget,
+            )
+            max_tokens = reasoning_budget
+            text, cut_off = await send(max_tokens)
+            self._reasoning_model = self.config.model
+        if cut_off == "reasoning":
+            raise RuntimeError(
+                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget on "
+                "reasoning before finishing its answer; raise vision.reasoning_max_tokens, "
+                "turn reasoning off for the model, or use a non-reasoning model"
+            )
+        if cut_off:
+            raise RuntimeError(
+                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget "
+                "before finishing its answer; raise vision.max_tokens"
+            )
+        return text
+
+    def _check_auth(self, label: str, status: int) -> None:
+        if status in {401, 403}:
+            # Some providers echo the rejected credential in the response body.
+            hint = "check backend permissions" if label == "Ollama" else "check vision.api_key and backend permissions"
+            self.auth_error = f"{label} HTTP {status}: {hint}"
+            raise RuntimeError(self.auth_error)
+        if status == 200:
+            self.auth_error = None
+
+    async def _post_json(
+        self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         session = await self._get_session()
         async with session.post(url, json=payload, headers=headers) as resp:
+            self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
-                raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body}")
-            data = await resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise RuntimeError("OpenAI-compatible provider returned no choices")
-        return str((choices[0].get("message") or {}).get("content") or "")
+                raise RuntimeError(f"{label} HTTP {resp.status}: {body}")
+            return await resp.json()
+
+    async def _post_openai(
+        self, url: str, payload: dict[str, Any], headers: dict[str, str]
+    ) -> dict[str, Any]:
+        session = await self._get_session()
+        fixes: list[str] = []
+        while True:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                self._check_auth("OpenAI-compatible", resp.status)
+                if resp.status == 200:
+                    self._openai_fixes.setdefault(self.config.model, set()).update(fixes)
+                    return await resp.json()
+                body = await resp.text()
+                fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
+                if fix is None:
+                    raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body[:300]}")
+
+                log_text, apply_fix = _OPENAI_FIXES[fix]
+                apply_fix(payload)
+                fixes.append(fix)
+                LOG.warning("OpenAI-compatible HTTP %d; retrying %s", resp.status, log_text)
 
     async def _call_anthropic(
         self,
@@ -563,24 +762,17 @@ class VisionClient:
             )
         content.append({"type": "text", "text": user_prompt})
         headers = {
-            "x-api-key": self.config.api_key,
+            "x-api-key": self._api_key,
             "anthropic-version": "2023-06-01",
         }
         payload = {
             "model": self.config.model,
             "system": system_prompt,
-            "max_tokens": max_tokens or self.config.max_tokens,
             "messages": [{"role": "user", "content": content}],
         }
-        session = await self._get_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                body = (await resp.text())[:300]
-                raise RuntimeError(f"Anthropic HTTP {resp.status}: {body}")
-            data = await resp.json()
-        parts = [
-            block.get("text", "")
-            for block in data.get("content") or []
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
-        return "\n".join(parts)
+
+        async def send(budget: int) -> tuple[str, str | None]:
+            payload["max_tokens"] = budget
+            return _anthropic_answer(await self._post_json("Anthropic", url, payload, headers))
+
+        return await self._complete(send, max_tokens or self.config.max_tokens)
