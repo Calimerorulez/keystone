@@ -8,6 +8,7 @@ import logging
 import re
 import ssl
 import time
+from collections import deque
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ import aiohttp
 
 from .config import Config, SearchConfig
 from .control import DeviceStateStore
-from .embedder import Embedder
+from .embedder import Embedder, OllamaTextEmbedder
 from .languages import select_language, translate_dictionary
 from .ram_tags import RamTagVocabulary
 from .search_translation import OllamaTranslator
@@ -69,6 +70,8 @@ class SearchService:
         )
 
         self._inference_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
+        self._stopping = False
         self._task: asyncio.Task[None] | None = None
         self._warmup_task: asyncio.Task[None] | None = None
         self._session: aiohttp.ClientSession | None = None
@@ -99,6 +102,8 @@ class SearchService:
 
     async def _infer[T](self, run: Callable[[], Coroutine[Any, Any, T]]) -> T:
         async with self._inference_lock:
+            if isinstance(self.embedder, OllamaTextEmbedder):
+                return await run()
             task = asyncio.create_task(run())
             try:
                 return await asyncio.shield(task)
@@ -122,46 +127,50 @@ class SearchService:
             LOG.warning("Background semantic tag index warmup failed: %s", self.semantic_index.last_error)
 
     async def start(self) -> None:
-        if self._task is not None or not self.config.embeddings.enabled:
-            return
-        if self.search_fingerprint is not None:
-            self._ensure_search_session()
-        self._media_session = aiohttp.ClientSession(
-            connector=PinnedTCPConnector(
-                ssl_context=self.client_ssl_context,
-                expected_fingerprint=self.media_fingerprint,
-            ),
-            timeout=aiohttp.ClientTimeout(total=20),
-        )
-        if self.semantic_index.supports_semantic and not getattr(
-            self.embedder, "lazy_text_model", False
-        ):
-            self._warmup_task = asyncio.create_task(
-                self._warm_semantic_index(), name="keystone-semantic-tags"
+        async with self._lifecycle_lock:
+            if self._task is not None or not self.config.embeddings.enabled:
+                return
+            self._stopping = False
+            if self.search_fingerprint is not None:
+                self._ensure_search_session()
+            self._media_session = aiohttp.ClientSession(
+                connector=PinnedTCPConnector(
+                    ssl_context=self.client_ssl_context,
+                    expected_fingerprint=self.media_fingerprint,
+                ),
+                timeout=aiohttp.ClientTimeout(total=20),
             )
-        self._task = asyncio.create_task(self._run_loop(), name="keystone-search")
+            if self.semantic_index.supports_semantic and not getattr(
+                self.embedder, "lazy_text_model", False
+            ):
+                self._warmup_task = asyncio.create_task(
+                    self._warm_semantic_index(), name="keystone-semantic-tags"
+                )
+            self._task = asyncio.create_task(self._run_loop(), name="keystone-search")
 
     async def stop(self) -> None:
-        tasks = [task for task in (self._warmup_task, self._task) if task is not None]
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        self._warmup_task = None
-        self._task = None
-        for sess in (self._session, self._media_session):
-            if sess is not None and not sess.closed:
-                await sess.close()
-        self._session = None
-        self._media_session = None
-        if self._translator is not None:
-            await self._translator.close()
-        self.connected = False
+        async with self._lifecycle_lock:
+            self._stopping = True
+            tasks = [task for task in (self._warmup_task, self._task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            self._warmup_task = None
+            self._task = None
+            for sess in (self._session, self._media_session):
+                if sess is not None and not sess.closed:
+                    await sess.close()
+            self._session = None
+            self._media_session = None
+            if self._translator is not None:
+                await self._translator.close()
+            self.connected = False
 
     async def _run_loop(self) -> None:
         backoff = 2.0
-        while True:
+        while not self._stopping:
             if not self.store.adopted:
                 await asyncio.sleep(2.0)
                 continue
@@ -176,12 +185,16 @@ class SearchService:
                         configured_fingerprint=self.config.controller.search_fingerprint,
                         auto_pin=self.config.controller.auto_pin_tls,
                     )
+                if self._stopping:
+                    return
                 self._ensure_search_session()
                 await self._connect_once()
                 backoff = 2.0
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if self._stopping:
+                    return
                 self.connected = False
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning("Search WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
@@ -208,21 +221,26 @@ class SearchService:
                 await self._translator.close()
 
     async def _serve_requests(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        pending: set[asyncio.Task[bytes | None]] = set()
-        replies: asyncio.Queue[asyncio.Task[bytes | None]] = asyncio.Queue(_MAX_PENDING_REQUESTS)
+        pending: deque[tuple[asyncio.Task[bytes | None], asyncio.Event]] = deque()
         slots = asyncio.BoundedSemaphore(_MAX_PENDING_REQUESTS)
-        skip_translation = asyncio.Event()
+        has_pending = asyncio.Event()
+
+        def signal_head() -> None:
+            if len(pending) > 1:
+                pending[0][1].set()
 
         async def send_replies() -> None:
             # Protect's tolerance for out-of-order replies is undocumented.
             while True:
-                task = await replies.get()
+                await has_pending.wait()
+                task, _ = pending[0]
                 reply = await asyncio.shield(task)
                 if reply is not None and not ws.closed:
                     await ws.send_bytes(reply)
-                pending.remove(task)
-                if len(pending) <= 1:
-                    skip_translation.clear()
+                pending.popleft()
+                if not pending:
+                    has_pending.clear()
+                signal_head()
                 slots.release()
 
         async with asyncio.TaskGroup() as group:
@@ -230,21 +248,21 @@ class SearchService:
             async for frame in ws:
                 if frame.type == aiohttp.WSMsgType.BINARY:
                     await slots.acquire()
-                    if pending:
-                        skip_translation.set()
+                    waiting_reply = asyncio.Event()
                     task = group.create_task(
-                        self.handle_frame(frame.data, skip_translation=skip_translation)
+                        self.handle_frame(frame.data, waiting_reply=waiting_reply)
                     )
-                    pending.add(task)
-                    replies.put_nowait(task)
+                    pending.append((task, waiting_reply))
+                    has_pending.set()
+                    signal_head()
                 elif frame.type == aiohttp.WSMsgType.ERROR:
                     raise ConnectionError("Search WebSocket transport error")
             writer.cancel()
-            for task in pending:
+            for task, _ in pending:
                 task.cancel()
 
     async def handle_frame(
-        self, wire: bytes, *, skip_translation: asyncio.Event | None = None
+        self, wire: bytes, *, waiting_reply: asyncio.Event | None = None
     ) -> bytes | None:
         msg = decode_message(wire)
         if msg.header.get("type") != "request":
@@ -254,7 +272,7 @@ class SearchService:
 
         try:
             if action == "NL_PARSE":
-                result = await self._handle_nl_parse(msg.body, skip_translation=skip_translation)
+                result = await self._handle_nl_parse(msg.body, waiting_reply=waiting_reply)
             elif action == "IMAGE_SEARCH":
                 result = await self._handle_image_search(msg.body)
             else:
@@ -265,7 +283,7 @@ class SearchService:
             return make_response(req_id, {}, error=str(exc), error_code=5)
 
     async def _handle_nl_parse(
-        self, body: dict[str, Any], *, skip_translation: asyncio.Event | None = None
+        self, body: dict[str, Any], *, waiting_reply: asyncio.Event | None = None
     ) -> dict[str, Any]:
         query = str(body.get("querySentence") or "").strip()
         if not query:
@@ -283,14 +301,20 @@ class SearchService:
         )
         visual = time_filters.pop("visualQuery")
         translation = self.search_config.translation
-        visual_language = select_language(
-            visual, self.search_config.language, self.search_config.auto_default_language,
-            nicknames, visual_only=True,
-        ) if visual and translation.enabled else None
+        visual_language = None
+        if visual and translation.enabled:
+            visual_language = select_language(
+                visual,
+                self.search_config.language,
+                self.search_config.auto_default_language,
+                nicknames,
+                visual_only=True,
+                command_source=query,
+            )
         if visual_language is not None:
             if self._translator is not None:
                 translated = await self._translator.translate(
-                    visual, visual_language, nicknames, interrupt=skip_translation
+                    visual, visual_language, nicknames, waiting_reply=waiting_reply
                 )
                 if translated is not None:
                     visual = translated

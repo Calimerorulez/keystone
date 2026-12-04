@@ -7,10 +7,12 @@ import re
 from collections.abc import Iterable, Iterator
 from datetime import date
 
+from ..taxonomy import OBJECT_FILTER_WORDS
+
 NAME = "Dutch"
 
 # Inflections are explicit so unknown words, identifiers and compounds stay intact.
-_GROUPS = {
+_OBJECTS = {
     "person": "persoon iemand",
     "people": "personen mensen",
     "man": "man",
@@ -59,6 +61,9 @@ _GROUPS = {
     "gate": "poort hek",
     "garden": "tuin",
     "street": "straat",
+}
+_GROUPS = {
+    **_OBJECTS,
     "red": "rood rode",
     "white": "wit witte",
     "black": "zwart zwarte",
@@ -89,7 +94,7 @@ _GROUPS = {
     "near": "bij",
     "not": "niet",
     "no": "geen",
-    "nothing": "niets",
+    "nothing": "niets niks",
     "nobody": "niemand",
     "never": "nooit",
     "nowhere": "nergens",
@@ -172,7 +177,7 @@ def translate_visual(query: str) -> str:
     def replace(match: re.Match[str]) -> str:
         phrase = _phrase(match)
         english = _VISUAL[phrase]
-        return match[0] if english == phrase or _english_homograph(match) else english
+        return match[0] if english == phrase or _preserve_homograph(match) else english
 
     return _VISUAL_PATTERN.sub(replace, query)
 
@@ -370,33 +375,41 @@ def _phrase(match: re.Match[str]) -> str:
 
 
 _ENGLISH_CONTEXT = {
-    "rode": re.compile(
-        r"\s+(?:a|an|the|home|away|on|his|her|their|past|along|across|through|"
-        r"into|to|around|out|up|down|off|over|by|back)\b",
-        re.IGNORECASE,
-    ),
     "auto": re.compile(r"\s+(?:parts|insurance|shop|repair|body)\b", re.IGNORECASE),
     "kind": re.compile(r"\s+(?:of|person|man|woman|child|and|to|enough)\b", re.IGNORECASE),
     "met": re.compile(r"\s+(?:his|her|their|my|our|your)\b", re.IGNORECASE),
     "en": re.compile(r"\s+route\b", re.IGNORECASE),
 }
-_NEXT_VISUAL_WORD = re.compile(r"\s+(\w+)")
+_NEXT_VISUAL_WORD = re.compile(r"\s+(\w+)(?=$|[\s,.!?;:])")
 _ENGLISH_SUBJECT = re.compile(r"\b(?:who|she|he|they|we|you|i)\s+$", re.IGNORECASE)
-_ENGLISH_CAMERA_NOUNS = frozenset(
-    {"car", "truck", "van", "bike", "bicycle", "motorcycle", "dog", "cat"}
-)
-_DUTCH_NEGATION = re.compile(r"\b(?:niet|geen|niets|niemand|nooit|zonder|nergens)\b", re.IGNORECASE)
+_VEHICLE_WORDS = OBJECT_FILTER_WORDS["vehicle"]
+_CAMERA_NOUNS = _VEHICLE_WORDS | frozenset(_OBJECTS)
+_NEGATION_WORDS = " ".join(
+    _GROUPS[term] for term in ("not", "no", "nothing", "nobody", "never", "without", "nowhere")
+).split()
+_DUTCH_NEGATION = re.compile(rf"\b{_alternatives(_NEGATION_WORDS)}\b", re.IGNORECASE)
 
 
-def _english_homograph(match: re.Match[str]) -> bool:
+def _preserve_homograph(match: re.Match[str]) -> bool:
     phrase = _phrase(match)
     before = match.start()
     if phrase in {"rode", "met"} and _ENGLISH_SUBJECT.search(
         match.string[max(0, before - 24) : before]
     ):
         return True
+    if phrase == "rode":
+        following = _NEXT_VISUAL_WORD.match(match.string, match.end())
+        if following is None:
+            return True
+        noun = following[1].lower()
+        return _VISUAL.get(noun, noun) not in _CAMERA_NOUNS
     context = _ENGLISH_CONTEXT.get(phrase)
     return context is not None and context.match(match.string, match.end()) is not None
+
+
+def is_visual_term(word: str) -> bool:
+    word = word.lower()
+    return _VISUAL.get(word, word) != word
 
 
 def has_negation(query: str) -> bool:
@@ -407,10 +420,10 @@ def is_proper_name(match: re.Match[str]) -> bool:
     words = match[0].lower().split()
     if any(word in _SPANS or word in _WEEKDAYS or word in _MONTHS for word in words):
         return False
-    if words[0] in _COLOR_WORDS:
-        # Keep a sentence-initial adjective or a known object phrase available for translation.
-        return bool(match.string[: match.start()].strip()) and words[1] not in _VISUAL
-    return True
+    if all(word in _VISUAL for word in words):
+        return False
+    # Colour descriptions of known vehicle makes remain visual phrases in any position.
+    return words[0] not in _COLOR_WORDS or words[1] not in _VEHICLE_WORDS
 
 
 def detect_temporal(query: str) -> bool:
@@ -422,23 +435,15 @@ def detect_temporal(query: str) -> bool:
     return False
 
 
-def detect_visual(query: str) -> bool:
+def detect_visual(query: str, dutch_command: bool = False) -> bool:
     if _COMMAND.match(query):
         return True
     for match in _VISUAL_PATTERN.finditer(query):
-        phrase = _phrase(match)
-        if _english_homograph(match):
+        if _preserve_homograph(match):
             continue
-        if phrase not in _SHARED_WORDS:
+        phrase = _phrase(match)
+        if phrase == "rode" or phrase not in _SHARED_WORDS:
             return True
-        if phrase == "rode":
-            next_word = _NEXT_VISUAL_WORD.match(query, match.end())
-            if next_word:
-                noun = next_word[1]
-                if (
-                    noun[0].isupper()
-                    or noun.lower() in _ENGLISH_CAMERA_NOUNS
-                    or noun.lower() in _VISUAL
-                ):
-                    return True
+        if dutch_command and _VISUAL[phrase] != phrase:
+            return True
     return False

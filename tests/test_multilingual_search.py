@@ -460,3 +460,38 @@ def test_review_english_clock_radius_is_elapsed_at_dst():
         ms("2026-03-29 01:55+01:00"),
         ms("2026-03-29 03:05+02:00"),
     )
+
+
+@pytest.mark.parametrize(
+    ("query", "visual"),
+    [
+        ("cyclist rode Alice's bike yesterday", "cyclist rode Alice's bike"),
+        ("cyclist rode John's bicycle gisteren", "cyclist rode John's bicycle"),
+        ("person who rode past the house", "person who rode past the house"),
+        ("rode auto", "red car"),
+        ("rode fiets", "red bicycle"),
+        ("rode auto gisteren", "red car"),
+        ("zoek naar auto", "car"),
+        ("toon auto's", "cars"),
+        ("zoek naar rode auto", "red car"),
+        ("find a red car", "a red car"),
+        ("person who rode past the house gisteren", "person who rode past the house"),
+        ("Rode Kruis gisteren", "Rode Kruis"),
+        ("persoon bij Witte Tesla gisteren", "person near white Tesla"),
+        ("persoon bij Witte Ford gisteren", "person near white Ford"),
+        ('persoon bij "Witte Tesla" gisteren', 'person near "Witte Tesla"'),
+        ("persoon bij Witte Tesla AB-123-C", "person near white Tesla AB-123-C"),
+        ("persoon die niks draagt", "person die nothing carrying"),
+    ],
+)
+async def test_final_review_visual_regressions(monkeypatch, query, visual):
+    monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
+    config = Config()
+    config.search.language = "auto"
+    config.search.translation.enabled = True
+    svc, embed = service(config)
+
+    result = await svc._handle_nl_parse({"querySentence": query})
+    embed.embed_text.assert_awaited_once_with(visual)
+    if "rode Alice" in query or "rode John" in query:
+        assert all("red" not in tag["tags"] for tag in result["keyTags"])

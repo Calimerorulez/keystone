@@ -7,6 +7,7 @@ import aiohttp
 import pytest
 
 from keystone.config import Config, SearchTranslationConfig, load_config
+from keystone.embedder import OllamaTextEmbedder
 from keystone.languages import LANGUAGES
 from keystone.ram_tags import RamTagVocabulary
 from keystone.search import SearchService
@@ -637,3 +638,251 @@ def test_review_explicit_yaml_translation_settings_take_precedence(tmp_path):
         "http://192.0.2.11:11434",
         "translation-test",
     )
+
+
+async def test_final_review_niks_translation_is_rejected_and_never_cached(monkeypatch):
+    translator = client()
+    request = AsyncMock(side_effect=["person carrying a bag", "person not carrying anything"])
+    monkeypatch.setattr(translator, "_request", request)
+    query = "persoon die niks draagt"
+    assert await translator.translate(query, DUTCH) is None
+    assert await translator.translate(query, DUTCH) == "person not carrying anything"
+    assert await translator.translate(query, DUTCH) == "person not carrying anything"
+    assert request.await_count == 2
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+async def test_final_review_healthy_translation_runs_behind_an_image(monkeypatch, fallback):
+    svc, embedder = ollama_service(fallback=fallback)
+    image_started = asyncio.Event()
+    release_image = asyncio.Event()
+    all_translations_started = asyncio.Event()
+    translations = []
+
+    async def hold_image(body):
+        image_started.set()
+        await release_image.wait()
+        return {"imgEmbed": [0.1] * 768}
+
+    async def translate(text, language):
+        translations.append(text)
+        if len(translations) == 3:
+            all_translations_started.set()
+        return {"rode auto": "red car", "witte bestelbus": "white van", "zwarte kat": "black cat"}[
+            text
+        ]
+
+    monkeypatch.setattr(svc, "_handle_image_search", hold_image)
+    monkeypatch.setattr(svc._translator, "_request", translate)
+    socket = attach_search_socket(svc)
+    try:
+        ids = [socket.send_request("IMAGE_SEARCH", {})]
+        await asyncio.wait_for(image_started.wait(), 1)
+        ids.extend(
+            socket.send_request("NL_PARSE", {"querySentence": query})
+            for query in ("rode auto", "witte bestelbus", "zwarte kat")
+        )
+        await asyncio.wait_for(all_translations_started.wait(), 1)
+        assert socket.outgoing.empty()
+        release_image.set()
+        responses = [await asyncio.wait_for(socket.outgoing.get(), 1) for _ in ids]
+        assert [response.header["id"] for response in responses] == ids
+        assert all(response.header["errorCode"] == 0 for response in responses)
+        assert [call.args[0] for call in embedder.embed_text.await_args_list] == [
+            "red car",
+            "white van",
+            "black cat",
+        ]
+    finally:
+        release_image.set()
+        await svc.stop()
+
+
+async def test_final_review_stop_during_send_reset(monkeypatch):
+    svc, _ = ollama_service()
+    socket = SearchSocket()
+    svc.store.mac = "020000000001"
+    svc.store.adopted = True
+    svc.search_fingerprint = "ab" * 32
+    session = MagicMock(closed=False, close=AsyncMock())
+    session.ws_connect.return_value.__aenter__.return_value = socket
+    svc._session = session
+    sending = asyncio.Event()
+    fault = asyncio.Event()
+
+    async def fail_send(wire):
+        sending.set()
+        await fault.wait()
+        raise ConnectionResetError("test transport reset")
+
+    monkeypatch.setattr(socket, "send_bytes", fail_send)
+    svc._task = asyncio.create_task(svc._run_loop())
+    socket.send_request("NL_PARSE", {"querySentence": "red car"})
+    await asyncio.wait_for(sending.wait(), 1)
+    fault.set()
+    stopping = asyncio.create_task(svc.stop())
+    try:
+        await asyncio.wait_for(asyncio.shield(stopping), 1)
+        session.ws_connect.assert_called_once()
+        session.close.assert_awaited_once()
+        assert not svc.connected
+        assert svc._task is None
+    finally:
+        if not stopping.done():
+            svc._task.cancel()
+            await stopping
+
+
+async def test_final_review_stop_cancels_ollama_embedding_request():
+    cfg = Config()
+    cfg.embeddings.backend = "ollama"
+    cfg.search.language = "en"
+    embedder = OllamaTextEmbedder(cfg.embeddings)
+    svc = SearchService(
+        cfg,
+        SimpleNamespace(timezone="Europe/Amsterdam"),
+        embedder,
+        RamTagVocabulary(),
+        client_ssl_context=None,
+        search_fingerprint=None,
+        media_fingerprint="",
+    )
+    started = asyncio.Event()
+    released = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def blocking_body():
+        started.set()
+        try:
+            await released.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return {"embeddings": [[0.1] * 768]}
+
+    response = MagicMock(status=200, json=AsyncMock(side_effect=blocking_body))
+    session = MagicMock(closed=False, close=AsyncMock())
+    session.post.return_value.__aenter__.return_value = response
+    embedder._session = session
+    socket = attach_search_socket(svc)
+    socket.send_request("NL_PARSE", {"querySentence": "red car"})
+    await asyncio.wait_for(started.wait(), 1)
+    stopping = asyncio.create_task(svc.stop())
+    try:
+        await asyncio.wait_for(asyncio.shield(stopping), 1)
+        assert cancelled.is_set()
+        session.post.return_value.__aexit__.assert_awaited_once()
+        assert socket.outgoing.empty()
+    finally:
+        released.set()
+        await stopping
+        await embedder.close()
+    session.close.assert_awaited_once()
+
+
+async def test_final_review_healthy_translation_finishes_when_it_precedes_image(monkeypatch):
+    svc, embedder = ollama_service(fallback=False)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    image_started = asyncio.Event()
+
+    async def translate(text, language):
+        started.set()
+        await release.wait()
+        return "red car"
+
+    async def image(body):
+        image_started.set()
+        return {"imgEmbed": [0.1] * 768}
+
+    monkeypatch.setattr(svc._translator, "_request", translate)
+    monkeypatch.setattr(svc, "_handle_image_search", image)
+    socket = attach_search_socket(svc)
+    try:
+        text_id = socket.send_request("NL_PARSE", {"querySentence": "rode auto"})
+        await asyncio.wait_for(started.wait(), 1)
+        image_id = socket.send_request("IMAGE_SEARCH", {})
+        await asyncio.wait_for(image_started.wait(), 1)
+        assert socket.outgoing.empty()
+        release.set()
+        replies = [await asyncio.wait_for(socket.outgoing.get(), 1) for _ in range(2)]
+        assert [response.header["id"] for response in replies] == [text_id, image_id]
+        assert all(response.header["errorCode"] == 0 for response in replies)
+        embedder.embed_text.assert_awaited_once_with("red car")
+    finally:
+        release.set()
+        await svc.stop()
+
+
+async def test_final_review_busy_search_translation_can_complete_and_cache(monkeypatch):
+    translator = client()
+    following_reply = asyncio.Event()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def translate(text, language):
+        started.set()
+        await release.wait()
+        return "red car"
+
+    request = AsyncMock(side_effect=translate)
+    monkeypatch.setattr(translator, "_request", request)
+    first = asyncio.create_task(
+        translator.translate("rode auto", DUTCH, waiting_reply=following_reply)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        following_reply.set()
+        assert await asyncio.wait_for(asyncio.shield(first), 1) is None
+        release.set()
+        assert await translator.translate("rode auto", DUTCH) == "red car"
+        assert await translator.translate("rode auto", DUTCH) == "red car"
+        request.assert_awaited_once()
+    finally:
+        await translator.close()
+
+
+async def test_final_review_reconnect_and_intentional_restart(monkeypatch):
+    svc, _ = ollama_service()
+    svc.search_config.language = "en"
+    svc.store.mac = "020000000001"
+    svc.store.adopted = True
+    svc.search_fingerprint = "ab" * 32
+    first, reconnected, restarted = (SearchSocket() for _ in range(3))
+
+    async def reset(wire):
+        raise ConnectionResetError("test transport reset")
+
+    monkeypatch.setattr(first, "send_bytes", reset)
+    mock_connector = MagicMock()
+    monkeypatch.setattr("keystone.search.PinnedTCPConnector", mock_connector)
+    session = MagicMock(closed=False, close=AsyncMock())
+    replacement = MagicMock(closed=False, close=AsyncMock())
+    media_session = MagicMock(closed=False, close=AsyncMock())
+    new_media_session = MagicMock(closed=False, close=AsyncMock())
+    session.ws_connect.side_effect = [
+        MagicMock(**{"__aenter__.return_value": first}),
+        MagicMock(**{"__aenter__.return_value": reconnected}),
+    ]
+    replacement.ws_connect.return_value.__aenter__.return_value = restarted
+    monkeypatch.setattr(
+        "keystone.search.aiohttp.ClientSession",
+        MagicMock(side_effect=[session, media_session, replacement, new_media_session]),
+    )
+    await svc.start()
+    try:
+        first.send_request("NL_PARSE", {"querySentence": "red car"})
+        req_id = reconnected.send_request("NL_PARSE", {"querySentence": "red car"})
+        assert (await asyncio.wait_for(reconnected.outgoing.get(), 6)).header["id"] == req_id
+        assert session.ws_connect.call_count == 2
+        await svc.stop()
+        session.close.assert_awaited_once()
+        media_session.close.assert_awaited_once()
+
+        await svc.start()
+        req_id = restarted.send_request("NL_PARSE", {"querySentence": "red car"})
+        assert (await asyncio.wait_for(restarted.outgoing.get(), 1)).header["id"] == req_id
+    finally:
+        await svc.stop()
+    replacement.close.assert_awaited_once()
+    new_media_session.close.assert_awaited_once()

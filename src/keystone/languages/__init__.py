@@ -12,8 +12,9 @@ from . import nl
 @dataclass(frozen=True)
 class SearchLanguage:
     name: str
-    detect_visual: Callable[[str], bool]
+    detect_visual: Callable[[str, bool], bool]
     detect_temporal: Callable[[str], bool]
+    is_visual_term: Callable[[str], bool]
     has_negation: Callable[[str], bool]
     is_proper_name: Callable[[re.Match[str]], bool]
     temporal_aliases: Callable[[str], Iterator[tuple[int, int, str]]]
@@ -26,6 +27,7 @@ LANGUAGES = {
         nl.NAME,
         nl.detect_visual,
         nl.detect_temporal,
+        nl.is_visual_term,
         nl.has_negation,
         nl.is_proper_name,
         nl.temporal_aliases,
@@ -82,6 +84,7 @@ def select_language(
     names: tuple[str, ...],
     *,
     visual_only: bool = False,
+    command_source: str = "",
 ) -> SearchLanguage | None:
     if configured != "auto":
         return LANGUAGES.get(configured)
@@ -94,7 +97,10 @@ def select_language(
             end = literal.end()
         parts.append(query[end:])
         probe = "".join(parts)
-        if profile.detect_visual(probe) or (not visual_only and profile.detect_temporal(probe)):
+        command_hint = profile.strip_command(command_source) != command_source
+        if profile.detect_visual(probe, command_hint) or (
+            not visual_only and profile.detect_temporal(probe)
+        ):
             return profile
     return LANGUAGES.get(default)
 

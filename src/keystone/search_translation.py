@@ -19,6 +19,7 @@ LOG = logging.getLogger(__name__)
 _MAX_QUERY_CHARS = 512
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_IN_FLIGHT = 4
+_REPLY_GRACE_SECONDS = 0.4
 _PLACEHOLDER = re.compile(r"<keep[0-9]+>")
 _WORD_OR_IDENTIFIER = re.compile(
     r"(?<![\w-])(?:[0-9]+(?:[.,][0-9]+)+|[^\W_]+(?:[-'’][^\W_]+)*)(?![\w-])"
@@ -51,7 +52,7 @@ def _literal_candidates(text: str, language: SearchLanguage) -> Iterator[re.Matc
             not word.islower()
             and not _NEGATION.search(word)
             and not language.has_negation(word)
-            and language.translate_visual(word).casefold() == word.casefold()
+            and not language.is_visual_term(word)
         ):
             yield match
 
@@ -106,25 +107,37 @@ def _read_translation(raw: bytes) -> str:
     return text.strip()
 
 
+async def _reply_grace(waiting_reply: asyncio.Event) -> None:
+    await waiting_reply.wait()
+    await asyncio.sleep(_REPLY_GRACE_SECONDS)
+
+
 @dataclass
 class _Translation:
     task: asyncio.Task[str | None]
     waiters: int = 0
+    background: bool = False
 
-    async def wait(self, interrupt: asyncio.Event | None) -> str | None:
+    async def wait(self, waiting_reply: asyncio.Event | None) -> str | None:
         self.waiters += 1
-        signal = asyncio.create_task(interrupt.wait()) if interrupt is not None else None
+        grace = (
+            asyncio.create_task(_reply_grace(waiting_reply)) if waiting_reply is not None else None
+        )
         try:
-            if signal is None:
+            if grace is None:
                 return await asyncio.shield(self.task)
-            done, _ = await asyncio.wait((self.task, signal), return_when=asyncio.FIRST_COMPLETED)
-            return self.task.result() if self.task in done else None
+            done, _ = await asyncio.wait((self.task, grace), return_when=asyncio.FIRST_COMPLETED)
+            if self.task in done:
+                return self.task.result()
+            # Finish within the normal bounded pool so a busy socket still warms the cache.
+            self.background = True
+            return None
         finally:
             self.waiters -= 1
             cleanup = []
-            if signal is not None:
-                cleanup.append(signal)
-            if self.waiters == 0 and not self.task.done():
+            if grace is not None:
+                cleanup.append(grace)
+            if self.waiters == 0 and not self.background and not self.task.done():
                 cleanup.append(self.task)
             for task in cleanup:
                 task.cancel()
@@ -149,7 +162,7 @@ class OllamaTranslator:
         language: SearchLanguage,
         names: tuple[str, ...] = (),
         *,
-        interrupt: asyncio.Event | None = None,
+        waiting_reply: asyncio.Event | None = None,
     ) -> str | None:
         if len(text) > _MAX_QUERY_CHARS or _PLACEHOLDER.search(text):
             return None
@@ -159,8 +172,6 @@ class OllamaTranslator:
         if translated is not None:
             self._cache.move_to_end(key)
         else:
-            if interrupt is not None and interrupt.is_set():
-                return None
             pending = self._in_flight.get(key)
             if pending is None:
                 if len(self._in_flight) >= _MAX_IN_FLIGHT:
@@ -168,14 +179,19 @@ class OllamaTranslator:
                 task = asyncio.create_task(self._translate(key, language))
                 pending = _Translation(task)
                 self._in_flight[key] = pending
-                task.add_done_callback(lambda completed: self._in_flight.pop(key, None))
+                task.add_done_callback(lambda completed: self._translation_finished(key, completed))
             if pending.task.cancelling():
                 return None
-            translated = await pending.wait(interrupt)
+            translated = await pending.wait(waiting_reply)
         if translated is None:
             return None
         result = _PLACEHOLDER.sub(lambda match: literals[match[0]], translated)
         return result if len(result) <= _MAX_QUERY_CHARS else None
+
+    def _translation_finished(self, key: tuple[str, str], task: asyncio.Task[str | None]) -> None:
+        pending = self._in_flight.pop(key)
+        if pending.background and not task.cancelled() and (error := task.exception()) is not None:
+            LOG.warning("Background search translation failed (%s)", type(error).__name__)
 
     async def _translate(self, key: tuple[str, str], language: SearchLanguage) -> str | None:
         _, masked = key
