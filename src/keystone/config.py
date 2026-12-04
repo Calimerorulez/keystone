@@ -14,7 +14,6 @@ from urllib.parse import urlsplit
 import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
-from .languages import LANGUAGE_CODES
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -626,6 +625,8 @@ class Config:
             raise ValueError("acceleration.gpu_loss_window_minutes must be >= 1")
 
     def validate_search(self) -> None:
+        from .languages import LANGUAGE_CODES
+
         search = self.search
         for key, allowed in (
             ("language", LANGUAGE_CODES | {"auto"}),
@@ -678,7 +679,6 @@ class Config:
         """Normalize and validate vision.* layout and cross-camera settings."""
         from .vlm import normalize_frame_layout
 
-        self.vision.provider = self.vision.provider.strip().lower()
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
@@ -697,6 +697,7 @@ class Config:
         )
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
+        self.vision.provider = self.vision.provider.strip().lower()
 
 
 def _as_bool(val: str) -> bool:
