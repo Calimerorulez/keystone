@@ -445,21 +445,25 @@ class KeystoneRuntime:
         )
 
     async def stop(self) -> None:
+        # Detach search before the first await so an adoption callback cannot restart it.
+        search, self.search = self.search, None
+        if self.control is not None:
+            self.control.on_adopted = None
+        if self._mgmt_runner is not None:
+            await self._mgmt_runner.cleanup()
+            self._mgmt_runner = None
+        if self.control is not None:
+            await self.control.stop()
+        if search is not None:
+            await search.stop()
         if self.discovery is not None:
             await self.discovery.stop()
             self.discovery = None
         if self.aiport is not None:
             await self.aiport.stop()
             self.aiport = None
-        if self.search is not None:
-            await self.search.stop()
-        if self.control is not None:
-            await self.control.stop()
         if self.worker is not None:
             await self.worker.stop()
-        if self._mgmt_runner is not None:
-            await self._mgmt_runner.cleanup()
-            self._mgmt_runner = None
         if self._web_runner is not None:
             await self._web_runner.cleanup()
             self._web_runner = None
