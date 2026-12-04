@@ -495,3 +495,35 @@ async def test_final_review_visual_regressions(monkeypatch, query, visual):
     embed.embed_text.assert_awaited_once_with(visual)
     if "rode Alice" in query or "rode John" in query:
         assert all("red" not in tag["tags"] for tag in result["keyTags"])
+
+
+@pytest.mark.parametrize(
+    ("query", "visual"),
+    [
+        ("the children rode bicycles yesterday", "the children rode bicycles"),
+        ("the children rode motorcycles gisteren", "the children rode motorcycles"),
+        ("the children rode Alice's bicycle yesterday", "the children rode Alice's bicycle"),
+        ("the children rode Alice’s bicycle gisteren", "the children rode Alice’s bicycle"),
+        ("rode auto's gisteren", "red cars"),
+        ("rode auto’s gisteren", "red cars"),
+        ("rode auto gisteren", "red car"),
+        ("rode fietsen gisteren", "red bicycles"),
+        ("rode fiets gisteren", "red bicycle"),
+    ],
+)
+async def test_review_homographs_and_apostrophe_plurals(monkeypatch, query, visual):
+    monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
+    config = Config()
+    config.search.language = "auto"
+    config.search.translation.enabled = True
+    svc, embed = service(config)
+
+    result = await svc._handle_nl_parse({"querySentence": query})
+    embed.embed_text.assert_awaited_once_with(visual)
+    assert result["timeTag"] == "yesterday"
+    assert all("red" not in tag["tags"] for tag in result["keyTags"]) == (not visual.startswith("red"))
+
+
+@pytest.mark.parametrize("word", ["bicycle", "bicycles", "motorcycle", "cars", "van"])
+def test_review_english_nouns_do_not_prove_dutch(word):
+    assert select_language(f"rode {word}", "auto", "en", (), visual_only=True) is None

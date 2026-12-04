@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterable, Iterator
 from datetime import date
 
-from ..taxonomy import OBJECT_FILTER_WORDS
+from ..taxonomy import OBJECT_FILTER_WORDS, VEHICLE_MAKES
 
 NAME = "Dutch"
 
@@ -25,7 +25,7 @@ _OBJECTS = {
     "cars": "auto's auto’s wagens",
     "van": "bestelbus bestelwagen busje",
     "vans": "bestelbussen bestelwagens busjes",
-    "truck": "vrachtwagen vrachtauto",
+    "truck": "vrachtwagen vrachtauto truck",
     "trucks": "vrachtwagens vrachtauto's vrachtauto’s",
     "bicycle": "fiets",
     "bicycles": "fietsen",
@@ -126,17 +126,18 @@ _VISUAL = {
     "met pet": "wearing a cap",
     "met een pet": "wearing a cap",
 }
-# Longest phrases win. Apostrophes and hyphens can be part of names or identifiers.
+# Longest phrases win. Apostrophes and hyphens extend the same token.
+_VISUAL_TOKEN_CHARS = r"[\w'’\-]"
 _VISUAL_PATTERN = re.compile(
-    r"(?<![\w'’\-])(?:"
+    rf"(?<!{_VISUAL_TOKEN_CHARS})(?:"
     + "|".join(
         re.escape(phrase).replace(r"\ ", r"\s+")
         for phrase in sorted(_VISUAL, key=len, reverse=True)
     )
-    + r")(?![\w'’\-])",
+    + rf")(?!{_VISUAL_TOKEN_CHARS})",
     re.IGNORECASE,
 )
-_SHARED_WORDS = frozenset({"auto", "en", "kind", "man", "met", "rode", "wit"})
+_SHARED_WORDS = frozenset({"auto", "en", "kind", "man", "met", "rode", "truck", "wit"})
 _COMMAND = re.compile(
     r"^(?:toon(?: mij)?|laat(?: me| mij)? zien|zoek(?: naar)?|vind)"
     r"(?: (?:alle|de|een))?(?: (?:gebeurtenissen|beelden) (?:van|met))?(?:\s+|$)",
@@ -380,10 +381,13 @@ _ENGLISH_CONTEXT = {
     "met": re.compile(r"\s+(?:his|her|their|my|our|your)\b", re.IGNORECASE),
     "en": re.compile(r"\s+route\b", re.IGNORECASE),
 }
-_NEXT_VISUAL_WORD = re.compile(r"\s+(\w+)(?=$|[\s,.!?;:])")
+_NEXT_VISUAL_WORD = re.compile(rf"\s+(\w+(?:['’\-]\w+)*)(?!{_VISUAL_TOKEN_CHARS})")
 _ENGLISH_SUBJECT = re.compile(r"\b(?:who|she|he|they|we|you|i)\s+$", re.IGNORECASE)
 _VEHICLE_WORDS = OBJECT_FILTER_WORDS["vehicle"]
-_CAMERA_NOUNS = _VEHICLE_WORDS | frozenset(_OBJECTS)
+# Use source-language object forms, Dutch loanwords and neutral vehicle makes.
+_DUTCH_OBJECT_TERMS = VEHICLE_MAKES | frozenset(
+    term for forms in _OBJECTS.values() for term in forms.split()
+)
 _NEGATION_WORDS = " ".join(
     _GROUPS[term] for term in ("not", "no", "nothing", "nobody", "never", "without", "nowhere")
 ).split()
@@ -399,10 +403,7 @@ def _preserve_homograph(match: re.Match[str]) -> bool:
         return True
     if phrase == "rode":
         following = _NEXT_VISUAL_WORD.match(match.string, match.end())
-        if following is None:
-            return True
-        noun = following[1].lower()
-        return _VISUAL.get(noun, noun) not in _CAMERA_NOUNS
+        return following is None or following[1].lower() not in _DUTCH_OBJECT_TERMS
     context = _ENGLISH_CONTEXT.get(phrase)
     return context is not None and context.match(match.string, match.end()) is not None
 
