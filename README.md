@@ -79,6 +79,8 @@ docker compose up -d
 
 During setup, enter your UniFi Protect controller's IP address. If you want event descriptions, enter your Ollama or AI server URL; **press Enter to skip descriptions for now** (Find Anything search still works right away).
 
+On Linux amd64 hosts with an Intel GPU, use the [Intel Compose override](#optional-intel-gpu--npu-acceleration-openvino--va-api) to run `ghcr.io/seearms/keystone:latest-intel` with access to `/dev/dri`.
+
 > **Docker Desktop on macOS/Windows and OrbStack on macOS:** Prefer [native Homebrew on macOS](#macos--apple-silicon-homebrew) or a Linux VM bridged to Protect's LAN. These Docker runtimes can rewrite inbound LAN source addresses, so adoption and PostgreSQL's `pg_hba.conf` see a VM gateway (for example, `192.0.2.1`) or `127.0.0.1` (OrbStack host mode) in place of Protect's IP. LAN UDP `10001` broadcasts do not reach the VM through published ports.
 >
 > If NAT is unavoidable, keep the controller setting pointed at Protect. Set `KEYSTONE_CONTROLLER_TRUSTED_PEERS` to the observed gateway IP or a comma-separated list of source IPs/CIDRs and `KEYSTONE_DEVICE_ADVERTISE_IP` to the address Protect can reach. Set both in Compose's `.env` or in the `keystone-aio` container environment. Every host behind the same gateway can pass the source-IP check, so restrict access to the published ports to Protect before NAT. For initial discovery when LAN UDP `10001` broadcasts cannot reach the container, use one of the [cross-VLAN / routed adoption](#adopting-across-vlans) options (UDP `10001` relay or `keystone announce --port <PROTECT_UDP_PORT>`).
@@ -124,20 +126,39 @@ Enter your Protect controller's IP and an optional vision server URL (leave it b
 
 </details>
 
+On x86-64 Linux, both installers offer OpenVINO inference and VA-API decoding when they detect an Intel GPU during interactive setup. Current Intel compute-runtime packages target recent Intel GPUs (such as Alder Lake, Raptor Lake, N100, Core Ultra, or Arc); older Intel integrated GPUs (such as Gen 9 / 9.5 UHD 630 on Skylake through Comet Lake) are not supported by current compute-runtime releases and may fail or crash under OpenVINO unless a compatible legacy OpenCL driver is installed — use `KEYSTONE_ACCEL=cpu` there. Set `KEYSTONE_ACCEL=auto` before running either installer to use detection in an unattended install, or `KEYSTONE_ACCEL=intel` (`openvino` is an alias) to request the Intel runtime explicitly. New unattended installs use CPU packages when the variable is unset. Upgrades preserve an installed OpenVINO runtime unless you select `KEYSTONE_ACCEL=cpu` (which removes `onnxruntime-openvino`, `openvino`, and `openvino-telemetry`).
+
+The Proxmox installer maps the Intel render node and its card node when available into the unprivileged container. If the host does not support `pct set --dev0`, use a Proxmox VE release with LXC Device Passthrough or configure an unprivileged device mapping manually. The render node needs read/write access for the guest's `render` group, and the card node for `video`. For an existing install, set `acceleration.ffmpeg_hwaccel: auto` in `/etc/keystone/config.yaml` and point `acceleration.ffmpeg_device` to the mapped render node if it differs from `/dev/dri/renderD128`.
+
 ### Unraid
 
-Add the template from the Unraid terminal (until it's in Community Applications):
+In the Unraid web UI, open **Apps**, search for **Keystone**, and click **Install**. [View Keystone in Unraid Community Apps](https://ca.unraid.net/apps/keystone-00kvmzc0p9mclg).
+
+Set **Network Type** to `br0` with a fixed LAN IP. Enter your Protect controller's IP and, if you want event descriptions, configure a vision provider and server URL. Click **Apply**. Keystone stores its data in `/mnt/user/appdata/keystone`. Template fields override the matching settings in `config.yaml`.
+
+The container uses bundled PostgreSQL by default. To connect an existing server, see [Use an existing PostgreSQL server with keystone-aio](#use-an-existing-postgresql-server-with-keystone-aio).
+
+<details>
+<summary>Manual install</summary>
+
+If you don't use Community Apps, download the template from the Unraid terminal:
 
 ```bash
 wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
   https://raw.githubusercontent.com/seeARMS/keystone/main/unraid/keystone.xml
 ```
 
-Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP, enter your Protect controller's IP (and optionally a vision provider/URL for descriptions), and apply. Everything is stored in `/mnt/user/appdata/keystone`; template fields override the matching settings in `config.yaml`.
+Go to **Docker → Add Container**, choose **Keystone**, and use the same network and controller settings above.
+
+</details>
+
+For Intel GPU acceleration on an amd64 host with `/dev/dri`, switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-intel` (or `:edge-intel` before the next versioned release is tagged). Choose **Add another Path, Port, Variable, Label or Device**, select **Device**, and map `/dev/dri` to `/dev/dri`. At startup, the container grants the Keystone user the numeric groups of the mapped render and card devices automatically.
+
+The template's advanced acceleration fields use `config.yaml` when left blank. Set **Acceleration provider** to `auto` for automatic inference provider selection and **FFmpeg hardware acceleration** to `auto` to enable AI Port hardware video decode, or set those options in the acceleration section of `config.yaml`.
 
 ### macOS / Apple Silicon (Homebrew)
 
-Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it with the same cluster manager after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address:
+Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. `install-daemons` stops the `brew services` jobs for Keystone and PostgreSQL. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address:
 
 ```bash
 brew tap seearms/keystone
@@ -316,6 +337,8 @@ docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
 
 Each AI Port dashboard lists only cameras paired to that instance. To view a standalone port's cameras, set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN.
 
+To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`. Leave the setting empty to use the frame-read clock. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the frame-read clock when it cannot calibrate.
+
 To show Protect names alongside MAC addresses, open **Integrations** in your console's Protect app and create an API key with read access to the paired cameras. For the standalone Compose template, set `KEYSTONE_CONTROLLER_API_KEY` in its `.env` and recreate the container. Deployments that load a `config.yaml` can also set `controller.api_key` there. Keystone refreshes the local Protect camera list every five minutes over HTTPS on TCP `443`. It pins the console's certificate on first use by default. To verify the certificate on the first connection too, set `KEYSTONE_CONTROLLER_API_FINGERPRINT` to its independently verified SHA-256 fingerprint. If your deployment loads a `config.yaml`, an explicit name in its `cameras:` section takes precedence. Cameras without a known name display their MAC address.
 
 </details>
@@ -362,6 +385,8 @@ enhance:
 ```
 
 Restart Keystone, then enable **Legacy Camera Enhancement → Face Recognition** on G4/G5 cameras (or **Face** smart detection on AI Port cameras). You can name people directly inside Protect's **Faces** tab without creating a photo folder. If you also want household names used inside written event descriptions, add a local photo gallery (see below).
+
+On the Keystone dashboard, **Ready** means the local models loaded. When the AI Key is enabled, the Face Recognition card also shows its latest setting from Protect and when it was received. If Protect shows AI Key Face Recognition enabled but the card still reports **Off**, turn Face Recognition off in Protect, apply the change, then turn it on and apply again. Check that the AI Key setting updates to **On** and test a fresh person detection. This refreshes the AI Key setting without re-adoption. For AI Port cameras, use the **Face** smart detection setting on the paired cameras.
 
 > **Model license notice:** Face recognition downloads pretrained InsightFace weights at runtime (verified by SHA-256). **InsightFace licenses these weights for non-commercial research only.** For other uses, including routine household monitoring, obtain appropriate rights before enabling `faces.enabled: true`. See [InsightFace's licensing terms](https://github.com/deepinsight/insightface#license). Keystone does not bundle or redistribute them.
 >
@@ -435,6 +460,8 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 - **`embeddings.quantization: int8`** (`KEYSTONE_EMBEDDINGS_QUANTIZATION`) is the biggest RAM saver (~65–74% less RAM than `fp32`). On ARM CPUs, search quality matches `fp32` closely (cosine ≥ 0.986); on x86 AVX2 CPUs there is a slight drop in ranking precision, so keep `fp32` if you have ≥ 4–6 GB RAM. Avoid `fp16` on CPU (slower and uses more RAM; GPU only) and `q4` (about 4× slower on CPU).
 - **`embeddings.lazy_text_model: true`** (default) only loads the search text encoder on your first Find Anything query. Set `embeddings.text_model_idle_unload_seconds: 300` to free it again when idle.
 - **`aiport.analyze_max_width: 640`** (default `960`, min `320`) lowers decode CPU on paired ONVIF cameras without affecting detection zone accuracy.
+- **`aiport.snapshot_max_width`** (default `1920`) is the resolution Protect's person and vehicle thumbnails are cropped from. ffmpeg encodes one extra JPEG per sampled frame at this width; `0`, or any value at or below `analyze_max_width`, saves that and crops from the analyzer frame instead (lower-resolution thumbnails).
+- **`aiport.reentry_seconds`** (default `0`) keeps an event open this long after everything in it leaves view. A person, vehicle or animal that comes back in the same colors, at the spot or through the frame edge where it left, keeps its event and thumbnail. For a path that passes below the camera, try `25`. The window starts at the last sighting and delays completion of the event. Color is a weak cue, so two people in similar clothes at the same entrance can be grouped together, and under infrared a return starts a new event. Leave it at zero to record separate visits after an object leaves view.
 - **Faster descriptions:** Set `vision.frame_layout: hybrid` or `strip` to cut vision latency roughly in half, or lower `vision.max_image_side` to `640`.
 
 ¹ `onnxruntime` CPU provider, 4 threads, per-process RSS. ² Whole-process estimate; actual usage depends on camera count and enabled features.
@@ -443,18 +470,41 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 
 ### Optional Intel GPU / NPU acceleration (OpenVINO & VA-API)
 
-Keystone defaults to CPU and software video decode on Linux so it works everywhere with no drivers. On Intel Core Ultra, Arc, or N100 hosts, you can offload ONNX models to OpenVINO and AI Port video decode to VA-API:
+On compatible Intel GPUs (such as Alder Lake, Raptor Lake, N100, Core Ultra, or Arc), Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API.
+
+The [Home Assistant OS app](#home-assistant-os) uses the Intel image on amd64 and gets GPU access without extra setup. The amd64 Intel images for Docker Compose and [Unraid](#unraid) also bundle Intel’s legacy compute drivers for Gen8, Gen9, and Gen11 graphics. A community member [ran seven Keystone ONNX models on a Coffee Lake UHD 630](https://github.com/seeARMS/keystone/issues/126) with these drivers. The legacy drivers ship in `:latest-intel` from v0.1.7. See [Intel’s legacy platform matrix](https://github.com/intel/compute-runtime/blob/master/documentation/LEGACY_PLATFORMS.md) for driver coverage and the [native installer guidance](#proxmox-lxc-debian-or-ubuntu) for Linux and Proxmox hosts outside Docker.
+
+For **Docker Compose**, run these commands in your Keystone Compose directory on a Linux amd64 host with a `/dev/dri/renderD*` device. Use the current setup script so it can record the render device's owning group as `KEYSTONE_RENDER_GID` in `.env`.
 
 ```bash
-pip install -e ".[openvino]"
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/docker-compose.intel.yml
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/setup-compose.py
+python3 setup-compose.py
+docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d
 ```
+
+In a repository checkout, use the included override and run `python3 scripts/setup-compose.py` for setup. Keep both `-f` options on later Compose commands, including image updates. The override appends `-intel` to `KEYSTONE_IMAGE_TAG` for Keystone, so set the base tag in `.env` (for example `edge`). If your host has multiple GPUs, set `KEYSTONE_RENDER_GID` to the owning group of the node selected by `acceleration.ffmpeg_device`.
+
+The Intel Compose override supplies `KEYSTONE_ACCEL_FFMPEG_HWACCEL=auto`. To use software decode with this override, set `KEYSTONE_ACCEL_FFMPEG_HWACCEL=none` in `.env`. An explicit environment value takes precedence over `config.yaml`.
+
+For **native installs**, install compatible OpenVINO and VA-API drivers for your hardware and replace the CPU ONNX Runtime wheel after installing Keystone.
+
+```bash
+pip uninstall -y onnxruntime
+pip install 'onnxruntime-openvino>=1.21.0' 'openvino>=2025.0.0'
+```
+
+Configure inference and video decode under `acceleration` in `config.yaml`.
 
 ```yaml
 acceleration:
+  enabled: true                  # Set false for CPU inference and software video decode
   provider: auto                  # auto | cpu | openvino | coreml | cuda | migraphx
   openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
   ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode only)
 ```
+
+Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding regardless of the backend settings. The default is `true`, which allows the configured providers to be used when available. When using `scripts/install.sh` or `scripts/proxmox-lxc.sh` before the next versioned release is tagged, set `KEYSTONE_REF=main` so the installed Keystone package includes `acceleration.enabled`.
 
 If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls back to CPU automatically. Active providers show up on the status dashboard and in `/api/status`.
 
@@ -482,7 +532,11 @@ The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROV
 
 ### AMD GPUs (MIGraphX)
 
-With an ONNX Runtime build that includes the MIGraphX execution provider (ROCm), `acceleration.provider: migraphx` runs the AI Port detector, the CLIP image encoder, the face detector and recognizer, the plate detector, and the GFPGAN face enhancer on an AMD GPU. MIGraphX compiles a separate program for each input shape, so the CLIP text encoder and plate OCR, whose inputs vary in size, stay on the CPU, and CLIP embeds one image at a time. Check that `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"` lists `MIGraphXExecutionProvider`, and give Keystone access to `/dev/kfd` and `/dev/dri/renderD*`. On an integrated GPU, also set `ffmpeg_hwaccel: vaapi` to decode AI Port streams on the GPU.
+The standard `keystone` and `keystone-aio` Docker images include `mesa-va-drivers`. Pass `/dev/dri` through to the container for out-of-the-box AMD VA-API hardware decode of AI Port streams with `acceleration.ffmpeg_hwaccel: auto` (the default). Give the Keystone process read/write access to the render device. On multi-GPU hosts where the AMD GPU is not `/dev/dri/renderD128`, set `acceleration.ffmpeg_device` (or `KEYSTONE_ACCEL_FFMPEG_DEVICE`) to the AMD render node.
+
+The standard images ship CPU-only ONNX Runtime. With an ONNX Runtime build that bundles `MIGraphXExecutionProvider` directly on import (Keystone does not register standalone `onnxruntime-ep-migraphx` plugin libraries), `acceleration.provider: migraphx` runs the AI Port detector, the CLIP image encoder, the face detector and recognizer, the plate detector, and the GFPGAN face enhancer on an AMD GPU. MIGraphX compiles a separate program for each input shape, so the CLIP text encoder and plate OCR, whose inputs vary in size, stay on the CPU, and CLIP embeds one image at a time. Check that `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"` lists `MIGraphXExecutionProvider` without extra registration calls, and give Keystone read/write access to `/dev/kfd` and the AMD `/dev/dri/renderD*` node.
+
+AMD's official prebuilt ROCm/MIGraphX wheels target supported GPUs such as RDNA 3/4 Radeon and Instinct models. Older RDNA 2 GPUs such as `gfx1036` fall outside that support. You can pass `HSA_OVERRIDE_GFX_VERSION` as an environment variable at your own risk. The override is experimental and unsupported. On low-compute-unit integrated GPUs such as the Radeon 610M (`gfx1036`), use VA-API for video decode and keep ONNX inference on CPU with `acceleration.provider: cpu`. See [AMD's ONNX Runtime GPU support matrix](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/inference/onnxruntime.html) for supported architectures (use a monolithic MIGraphX build rather than a plugin-only `onnxruntime-ep-migraphx` package).
 
 ```yaml
 acceleration:
@@ -521,7 +575,7 @@ With these settings, `auto` selects CoreML for SCRFD at 640 px and ArcFace `w600
 
 To run an individual model on CPU, add its label from the `inference` section of `/api/status` to `acceleration.cpu_models`, for example `["face:w600k_r50"]`. The environment equivalent is the comma-separated `KEYSTONE_ACCEL_CPU_MODELS`.
 
-On macOS, `keystone macos setup` starts with `ffmpeg_hwaccel: none` (software decode); set `ffmpeg_hwaccel: auto` to check for VideoToolbox in the configured FFmpeg. On Linux it probes the VA-API device. VideoToolbox samples frames on hardware surfaces, then downloads the selected frames in NV12 or P010 before scaling and JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend and the active inference provider for loaded models. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
+AI Port decode defaults to `ffmpeg_hwaccel: auto`. On Linux it checks that the configured FFmpeg can initialize VA-API on the render device. If the default `/dev/dri/renderD128` is missing, it checks other accessible render nodes. On macOS, `auto` checks for VideoToolbox in the configured FFmpeg. `keystone macos setup` writes `ffmpeg_hwaccel: none` for new setups. Change it to `auto` to opt in. VideoToolbox samples frames on hardware surfaces, then downloads the selected frames in NV12 or P010 before scaling and JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend. Its Acceleration popover shows detected devices, decode readiness, loaded inference providers, and CPU fallbacks. Run `keystone doctor` for local device permissions and driver diagnostics. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
 
 Use the [Apple Silicon inference benchmark](docs/macos-inference-benchmark.md) to compare CLIP, detection and caption latency, CPU use and memory on your Mac.
 
@@ -585,17 +639,17 @@ See [Dutch Find Anything search](docs/dutch-search.md) for language setup and ex
 - **Speech-to-Text (`speechToText`, featureFlags `supportTts` & `supportStt`)**: Fetches Protect's audio-only MP4 export (`skipVideo=true`, retrying transient `404`s), decodes 16 kHz mono audio with FFmpeg, transcribes with Whisper (log-mel + timestamp-constrained greedy decoding on onnxruntime, with no-speech and leading-silence gating), and POSTs `{camera, event, stt: [{startMs, endMs, text}]}` to `/internal/aiprocessors/speech-to-text`. Segment timestamps use Unix epoch milliseconds for synchronized event playback; queued/active jobs are reported to Protect as `UI_AUTO_STT`.
 - **Built-in AI Port (`UP AI PORT X`, `0xa5f5`)**: Uses Protect's higher-capacity `0xa5f5` profile (`3.0` capacity points, vs. `1.0` on a standard `UP-AI-Port`) so a single Keystone instance can pair up to **10x 1080p ONVIF cameras** (in Protect's UI it appears as `UP AI PORT X`). Relays video to Protect's `ms` (`:7550`/`:7551`) using zero-video-transcode `extendedFlv` with AVC sequence-header normalization and automatic silent-audio fallback, runs motion-gated Apache-2.0 **YOLOX** ONNX detection, and evaluates Protect's configured polygon `zones` and `excludeZones`, line-crossing tripwires (`lines`, A2B/B2A/both with per-object counts) and loitering zones (`loiterZones`, per-object dwell times; tracks dwelling in a loiter zone are exempt from parked-object suppression until they trigger).
 - **AI Port package detection (`package` / `packageMaincam`)**: Keystone advertises both `package` (`smartDetectTypes`) and `packageMaincam` (`hasPackageZoneSupportForPrimaryLens`) in `features.smartDetect` when `aiport.package_enabled: true` (default). The Apache-2.0 D-FINE Small Objects365 ONNX model (class `21`, `Storage box`) loads lazily on the first scan for a camera where Protect enabled `package`, runs throttled every `aiport.package_scan_interval_seconds` during motion or person/vehicle presence plus `+3s` and `+8s` follow-up scans after a person leaves, filters by Protect's configured package zones and `excludeZones`, optionally checks each 15%-padded candidate crop via zero-shot CLIP cosine margin against parcel vs. porch false-positive prompts (falling back to a stricter D-FINE score floor if CLIP is unavailable), and suppresses already-reported stationary boxes by IoU (1800s TTL, cleared after 3 consecutive absent scans) so each delivered box emits one crisp `EventSmartDetect` arrival event with crop snapshot.
-- **AI Port Smart Audio detection (all 9 `alrm*` classes)**: For paired cameras with audio, Keystone advertises all 9 Protect `AUDIO_TYPES` (`alrmSpeak`, `alrmBark`, `alrmBabyCry`, `alrmSmoke`, `alrmCmonx`, `alrmSiren`, `alrmBurglar`, `alrmCarHorn`, `alrmGlassBreak`) in `features.smartDetect` (Protect derives `smartDetectAudioTypes` from it) and reports `isAudioEventReady`. When Protect enables any `enableAlrm*` flags via `ChangeAudioEventsSettings`, Keystone starts one shared audio-only FFmpeg decoder (16 kHz mono PCM) for that camera. Silero VAD (MIT, shared ONNX session, per-camera RNN state) loads lazily only if `alrmSpeak` is enabled; Google YAMNet (Apache-2.0, shared ONNX session, 0.975 s sliding window / 0.48 s hop) loads lazily only if any of the other 8 audio alarms is enabled. Both feed a per-camera multi-alarm tracker (`AudioEventTracker`) that handles overlapping alarms cleanly and emits full 9-key `EventSmartAudio` `enter` / `moving` / `leave` payloads. Nothing runs while Protect has all audio detections off. Cameras that list an audio track but send no audio back off quietly (30s, then 60s), and FLV ingest retries audio on later reconnects after a transient startup timeout (`aiport.flv_audio_header_timeout`, default `15s`). Tune with `aiport.audio_vad_*` and `aiport.audio_alarms_*`, or disable either with `audio_vad_enabled: false` / `audio_alarms_enabled: false`.
+- **AI Port Smart Audio detection (all 9 `alrm*` classes)**: For paired cameras with audio, Keystone advertises all 9 Protect `AUDIO_TYPES` (`alrmSpeak`, `alrmBark`, `alrmBabyCry`, `alrmSmoke`, `alrmCmonx`, `alrmSiren`, `alrmBurglar`, `alrmCarHorn`, `alrmGlassBreak`) in `features.smartDetect` (Protect derives `smartDetectAudioTypes` from it) and reports `isAudioEventReady`. When Protect enables any `enableAlrm*` flags via `ChangeAudioEventsSettings`, Keystone starts one shared audio-only FFmpeg decoder (16 kHz mono PCM) for that camera. Silero VAD (MIT, shared ONNX session, per-camera RNN state) loads lazily only if `alrmSpeak` is enabled; Google YAMNet (Apache-2.0, shared ONNX session, 0.975 s sliding window / 0.48 s hop) loads lazily for the other 8 audio alarms and also verifies Silero VAD speech candidates on demand (rejecting bird calls, animal vocalizations, and wind while keeping `audio_vad_yamnet_verify: true`). Both feed a per-camera multi-alarm tracker (`AudioEventTracker`) that handles overlapping alarms cleanly and emits full 9-key `EventSmartAudio` `enter` / `moving` / `leave` payloads. Nothing runs while Protect has all audio detections off. Cameras that list an audio track but send no audio back off quietly (30s, then 60s), and FLV ingest retries audio on later reconnects after a transient startup timeout (`aiport.flv_audio_header_timeout`, default `15s`). Tune with `aiport.audio_vad_*` and `aiport.audio_alarms_*`, or disable either with `audio_vad_enabled: false` / `audio_alarms_enabled: false`.
 - **Native Face Recognition (`supportFaceRecognition` / AI Port `face`)**: On the AI Key (G4/G5 cameras), each person event's `recognize-anything` upload carries a `face` part: one track per distinct face (same-event duplicates collapse at cosine ≥ 0.55, keeping the sharpest frame), a 512-dim ArcFace embedding, a square head-and-shoulders crop, and a link to Protect's person tracker. On the AI Port (paired ONVIF/Nest cameras), Keystone scans head-and-shoulders regions while a person is visible (at most every 1.5 s per camera, stopping once a sharp frontal face is held) and emits `objectType: "face"` tracks in `EventSmartDetect`, linked to the person. Cross-camera identity propagation carries recognized names within `propagation_seconds` when no conflicting local face is visible (`unknown_quality_faces == 0`) via direct multi-view person CLIP matching (`≥ 0.85` fail-safe default) or companion-object/episode continuity with VLM visual corroboration. Webhook/MQTT payloads include `identities` and `people`.
 - **License plate recognition (`supportLicensePlateRecognition` / AI Port `licensePlate`)**: On the AI Key, `recognizeKeyFrames` jobs with `ramType: "videoWithRecognition"` (or `vehicleMeta`) are scanned on up to `lpr.max_frames` vehicle frames decoded at up to 2560px. Keystone adds an `lpr` JSON part (Protect 7.4 `lprInferenceSchema`) plus one JPEG per plate crop to the same `recognize-anything` multipart POST as `ram`. Plate crops use tracker IDs from `920000` up, and `lprAttrs` carries both the plate tracker (`objectType: "licensePlate"`) and Protect's own vehicle tracker (`matchedName`, string-only `namesTopK`, `topKCandidate`), so Protect's `VehicleRecognizer` files the car under `vehicle_LPR-<PLATE>`. On the AI Port, `licensePlate` is advertised in `features.smartDetect`. When Protect enables it in `ChangeSmartDetectSettings`, vehicle tracks are read (at most every 1.5 s per camera while moving, locked at ≥ 0.88) and the `leave` event carries `smartDetectSnapshotName` and `trackerIDAttrMap[vehicle].matchedName`. The YOLOv9 plate detectors from open-image-models are deliberately not used, because they derive from GPL-3.0 YOLOv9 code.
 - **Retroactive processing (`supportRetroactiveProcessing`)**: When `embeddings.retroactive_processing: true`, Protect sends batches of `recognizeKeyFrames` (`ramType: multipleImages`) with stored detection thumbnails. `getTaskQueueInfo` shapes `UI_TASK_NUM` so Protect's batch budget (`50 - UI_TASK_NUM`) matches free retroactive queue slots (`retroactive_max_queued`, default `32`) and pauses whenever live jobs are queued; `UI_AUTO_RAM` always reports the true backlog. Missing/corrupt thumbnails (`404`/`410`) are skipped individually, valid thumbnails run in one batched CLIP forward pass, and the callback always completes so Protect never loops on pruned events.
 
 ### Security defaults
 
-- **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy. The page is fully self-contained (no CDN or remote fonts) and is served with a hash-pinned Content-Security-Policy that only allows its own scripts and same-origin API calls.
+- **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy. To limit who can open it, list client IPs or CIDRs in `web.allowed_clients` (or comma-separated in `KEYSTONE_WEB_ALLOWED_CLIENTS`); other clients get `403` everywhere except `/healthz`. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. The Home Assistant app uses this to serve the dashboard only through Ingress. The page is fully self-contained (no CDN or remote fonts) and is served with a hash-pinned Content-Security-Policy that only allows its own scripts and same-origin API calls.
 - **TLS pinning**: Controller control/media (`:7442`/`:7444`), search (`:7443`), and encrypted FLV relays enforce exact leaf SHA-256 pins (TOFU by default, or pre-verified via `keystone trust --pin --control-fingerprint ...`).
 - **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Protect rotates credentials on adoption, after which Keystone rejects factory credentials. Password verification runs off the event loop with per-IP backoff.
-- **Adoption sources**: Keystone accepts adoption requests from `controller.host` by default. Opt in to additional source IPs or CIDRs with `controller.trusted_peers` (YAML list or comma-separated string) or `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. For PostgreSQL outside Docker, place any additional source rules before the relevant rejection rules in `pg_hba.conf`.
+- **Adoption sources**: Keystone accepts adoption requests from `controller.host` by default. Opt in to additional source IPs or CIDRs with `controller.trusted_peers` (YAML list or comma-separated string) or `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. `install.sh`, `keystone macos setup`, and `keystone-aio` also allow these sources in `pg_hba.conf`. For other PostgreSQL setups, place any additional source rules before the relevant rejection rules in `pg_hba.conf`.
 
 ### Required network ports (for segmented VLANs)
 
@@ -628,7 +682,11 @@ docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
 
 You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT`) temporarily while adopting; Keystone stops sending unicast discovery packets automatically once all enabled targets are adopted. When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port — verify both in Protect's UniFi Devices list or Keystone's dashboard/`/api/status`.
 
+**When the Protect console is also the router for Keystone's VLAN** (for example a UDM or UCG), Protect connects to Keystone from the console's address on that VLAN, not from `controller.host`. Keep `controller.host` set to Protect's address and add the console's VLAN address to `controller.trusted_peers` (Keystone logs it as `Rejected /api/adopt from unauthorized peer <IP>`). PostgreSQL needs the same address, or Find Anything returns nothing while adoption and captions work. Rerun `install.sh` or `keystone macos setup`, or restart `keystone-aio`, after changing it.
+
 ### Kubernetes & dedicated-IP deployments
+
+The all-in-one image can also [use an existing PostgreSQL server](#use-an-existing-postgresql-server-with-keystone-aio) while keeping Find Anything on the same IP as Keystone.
 
 <details>
 <summary>Networking requirements for Kubernetes, macvlan, and LoadBalancer setups</summary>
@@ -641,12 +699,47 @@ You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_
 
 </details>
 
+### Use an existing PostgreSQL server with keystone-aio
+
+Use PostgreSQL 16+ with `pgvector`, `pg_trgm`, and `intarray` available. Enable TLS with a server certificate, `ssl = on`, and `ssl_min_protocol_version = 'TLSv1.2'`. Protect uses the fixed name `unifi-protect` for both the role and the database, so use one Keystone per PostgreSQL cluster. You manage PostgreSQL and pgvector upgrades on that server.
+
+1. Keep Keystone's LAN network (`br0` on Unraid) and attach the container to PostgreSQL's Docker network as a second network. On Unraid 7.4+, choose the database network under **Additional Networks** in the Keystone container template. Unraid saves that attachment across updates and re-creation. See the [Unraid 7.4 release notes](https://docs.unraid.net/unraid-os/release-notes/7.4.0/#containers--docker).
+
+   For a manual attachment, run `docker network connect <database-network> <keystone-container>`. Docker can also assign a fixed address with `--ip` on a network with a configured subnet. After replacing a container with a manual attachment, reconnect it. See [Docker's network connect reference](https://docs.docker.com/reference/cli/docker/network/connect/) and the [Unraid Docker docs](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/managing-and-customizing-containers/).
+
+2. From the database server, run [`docker/init-protect-db.sql`](docker/init-protect-db.sql) as a PostgreSQL superuser. Then use `\password keystone` in `psql` to set the rotation role's password. Protect sets the separate `unifi-protect` password during adoption.
+
+   ```bash
+   psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -f docker/init-protect-db.sql
+   psql -X -U postgres -d postgres -c "SET password_encryption = 'scram-sha-256'" -c '\password keystone'
+   ```
+
+3. Use `docker network inspect <database-network>` to find Keystone's address on that network. Add these rules to the server's `pg_hba.conf` above any broader rules, replacing `192.0.2.20/32` with that address as a single-host CIDR (`/32` for IPv4, `/128` for IPv6). The last line rejects these roles from every other address and over plain TCP, even if a later rule allows all users. Reload PostgreSQL. If the address changes after container recreation, update the rules and reload again.
+
+   ```text
+   hostssl  unifi-protect           unifi-protect           192.0.2.20/32  scram-sha-256
+   hostssl  postgres,unifi-protect  keystone                192.0.2.20/32  scram-sha-256
+   host     all                     unifi-protect,keystone  all            reject
+   ```
+
+   The forwarder accepts connections on Keystone's port 5432 from the controller and any `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. It passes TLS through to PostgreSQL, which sees Keystone's address on the shared network. Restrict access for these two roles to that address.
+
+4. Set the following variables and restart the container. Unraid exposes them in **Advanced View**.
+
+   | Variable | Value |
+   | --- | --- |
+   | `KEYSTONE_POSTGRES_HOST` | PostgreSQL's container name on the shared network, or its IP address. A blank value selects the bundled database. |
+   | `KEYSTONE_POSTGRES_PORT` | Port on the server. Defaults to `5432`. |
+   | `KEYSTONE_POSTGRES_USER` | Rotation role. Defaults to `keystone`. A custom role needs the same login, grants and database access. |
+   | `KEYSTONE_POSTGRES_PASSWORD` | Password for the rotation role. Required in external mode. |
+
+   External mode generates the password-sync URL with `sslmode=require`. It takes precedence over any `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL` value.
+
+A newly configured external database starts with an empty search index. When switching an already adopted AI Key, re-adopt it in Protect to set the login password on the external server. Keystone keeps the old `/data/postgres` directory so you can switch back.
+
 ### Development
 
-```bash
-ruff check src tests
-pytest -v
-```
+See the [contributor guide](CONTRIBUTING.md) to set up a checkout, run the checks, and open a pull request.
 
 <details>
 <summary>Status dashboard architecture, history storage, and frontend build</summary>

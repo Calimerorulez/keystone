@@ -15,6 +15,7 @@ import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
+from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
 
 
@@ -108,10 +109,17 @@ class VisionConfig:
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
     extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
+    language: str = ""
 
     @property
     def captions_enabled(self) -> bool:
         return self.provider.lower() != "disabled" and bool(self.model)
+
+    @property
+    def localized_description_language(self) -> str:
+        """Return the configured language, or an empty string for default English behavior."""
+        language = (self.language or "").strip()
+        return "" if language.casefold() in {"english", "en"} else language
 
     def resolved_api_key(self) -> str:
         key = str(self.api_key)
@@ -145,14 +153,15 @@ class AccelerationConfig:
     coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
     migraphx_precision: str = "FP32"  # "FP16" | "FP32"
     migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
-    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi" | "videotoolbox"
-    ffmpeg_device: str = "/dev/dri/renderD128"
+    ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox"
+    ffmpeg_device: str = DEFAULT_VAAPI_DEVICE
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
     # gpu_loss_window_minutes, start on the CPU instead to avoid a restart loop.
     restart_on_gpu_loss: bool = True
     gpu_loss_max_restarts: int = 3
     gpu_loss_window_minutes: int = 30
+    enabled: bool = True
 
 
 @dataclass
@@ -317,12 +326,14 @@ class WebConfig:
     enabled: bool = True
     bind_host: str = "127.0.0.1"
     port: int = 8088
+    allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
 
 
 MIN_ANALYZE_WIDTH = 320
 
 
 DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
+DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD = 0.20
 DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
 
 
@@ -345,10 +356,16 @@ class AiPortConfig:
     detector_auto_download: bool = True
     detector_threads: int = 2
     detect_fps: float = 1.0
+    camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
+    # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
+    # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
+    # use the analyzer frames.
+    snapshot_max_width: int = 1920
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
+    reentry_seconds: float = 0.0
     stationary_timeout_seconds: float = 12.0
     # Speech detection (Protect alrmSpeak / EventSmartAudio) via Silero VAD. Costs nothing until
     # Protect enables speech detection for an audio-capable camera (enableAlrmSpeak=1).
@@ -361,6 +378,8 @@ class AiPortConfig:
     audio_vad_hangover_ms: int = 2000
     audio_vad_max_event_seconds: float = 90.0
     audio_vad_min_dbfs: float = DEFAULT_AUDIO_VAD_MIN_DBFS
+    audio_vad_yamnet_verify: bool = True  # Confirm Silero VAD candidates with YAMNet (rejects birds/animals)
+    audio_vad_yamnet_threshold: float = DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD
     # Smart Audio alarm classification (the other 8 Protect alrm* types) via Apache-2.0 YAMNet ONNX.
     # Lazy-loaded only when Protect enables at least one non-speech audio alarm on an audio camera.
     audio_alarms_enabled: bool = True
@@ -464,6 +483,7 @@ class Config:
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
+        self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
         self.validate_search()
@@ -489,6 +509,13 @@ class Config:
             self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
+
+    def validate_web(self) -> None:
+        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        try:
+            self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
+        except ValueError as exc:
+            raise ValueError(f"web.allowed_clients: {exc}") from exc
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -579,6 +606,16 @@ class Config:
                 f"aiport.analyze_max_width must be >= {MIN_ANALYZE_WIDTH} (got {width})"
             )
         self.aiport.analyze_max_width = width - (width % 2)  # MJPEG/yuv420 needs even widths
+        snapshot_width = int(self.aiport.snapshot_max_width or 0)
+        if snapshot_width and snapshot_width < MIN_ANALYZE_WIDTH:
+            raise ValueError(
+                f"aiport.snapshot_max_width must be 0 or >= {MIN_ANALYZE_WIDTH} (got {snapshot_width})"
+            )
+        self.aiport.snapshot_max_width = snapshot_width - (snapshot_width % 2)
+        reentry = float(self.aiport.reentry_seconds)
+        if not 0 <= reentry <= 60:
+            raise ValueError("aiport.reentry_seconds must be between 0 and 60")
+        self.aiport.reentry_seconds = reentry
         self.validate_aiport_audio()
         self.validate_aiport_package()
         self.validate_enhance()
@@ -589,6 +626,7 @@ class Config:
         for key in (
             "audio_vad_enabled",
             "audio_vad_auto_download",
+            "audio_vad_yamnet_verify",
             "audio_alarms_enabled",
             "audio_alarms_auto_download",
         ):
@@ -612,6 +650,9 @@ class Config:
         ap.audio_vad_min_dbfs = float(ap.audio_vad_min_dbfs)
         if not -90.0 <= ap.audio_vad_min_dbfs <= 0.0:
             raise ValueError("aiport.audio_vad_min_dbfs must be between -90 and 0")
+        ap.audio_vad_yamnet_threshold = float(ap.audio_vad_yamnet_threshold)
+        if not 0.05 <= ap.audio_vad_yamnet_threshold <= 0.95:
+            raise ValueError("aiport.audio_vad_yamnet_threshold must be between 0.05 and 0.95")
         ap.audio_alarms_threads = int(ap.audio_alarms_threads)
         if not 1 <= ap.audio_alarms_threads <= 16:
             raise ValueError("aiport.audio_alarms_threads must be between 1 and 16")
@@ -693,6 +734,7 @@ class Config:
         )
 
         acc = self.acceleration
+        acc.enabled = _as_bool(acc.enabled) if isinstance(acc.enabled, str) else bool(acc.enabled)
         acc.provider = normalize_accel_provider(acc.provider)
         if not isinstance(acc.cpu_models, list) or any(
             not isinstance(label, str) or not label.strip() for label in acc.cpu_models
@@ -727,7 +769,7 @@ class Config:
                 str(Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / default_dir),
             )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
-        acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
+        acc.ffmpeg_device = (acc.ffmpeg_device or "").strip() or DEFAULT_VAAPI_DEVICE
         acc.restart_on_gpu_loss = (
             _as_bool(acc.restart_on_gpu_loss)
             if isinstance(acc.restart_on_gpu_loss, str)
@@ -800,6 +842,9 @@ class Config:
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+        # YAML reads unquoted no/yes/on/off as booleans (e.g. Norwegian "no").
+        if self.vision.language is not None and not isinstance(self.vision.language, str):
+            raise ValueError('vision.language must be text; quote YAML values such as "no"')
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
@@ -950,8 +995,11 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_ADVERTISE_IP", cfg.aiport, "advertise_ip", str),
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
+        ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
+        ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
+        ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
         ("AIPORT_AUDIO_VAD_ENABLED", cfg.aiport, "audio_vad_enabled", _as_bool),
         ("AIPORT_AUDIO_VAD_MODEL_DIR", cfg.aiport, "audio_vad_model_dir", str),
         ("AIPORT_AUDIO_VAD_AUTO_DOWNLOAD", cfg.aiport, "audio_vad_auto_download", _as_bool),
@@ -961,6 +1009,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_AUDIO_VAD_HANGOVER_MS", cfg.aiport, "audio_vad_hangover_ms", int),
         ("AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS", cfg.aiport, "audio_vad_max_event_seconds", float),
         ("AIPORT_AUDIO_VAD_MIN_DBFS", cfg.aiport, "audio_vad_min_dbfs", float),
+        ("AIPORT_AUDIO_VAD_YAMNET_VERIFY", cfg.aiport, "audio_vad_yamnet_verify", _as_bool),
+        ("AIPORT_AUDIO_VAD_YAMNET_THRESHOLD", cfg.aiport, "audio_vad_yamnet_threshold", float),
         ("AIPORT_AUDIO_ALARMS_ENABLED", cfg.aiport, "audio_alarms_enabled", _as_bool),
         ("AIPORT_AUDIO_ALARMS_MODEL_DIR", cfg.aiport, "audio_alarms_model_dir", str),
         ("AIPORT_AUDIO_ALARMS_AUTO_DOWNLOAD", cfg.aiport, "audio_alarms_auto_download", _as_bool),
@@ -989,6 +1039,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
         ("VISION_MODEL", cfg.vision, "model", str),
+        ("VISION_LANGUAGE", cfg.vision, "language", str),
         ("VISION_API_KEY", cfg.vision, "api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
@@ -1004,6 +1055,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
             float,
         ),
         ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
+        ("ACCEL_ENABLED", cfg.acceleration, "enabled", _as_bool),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
         ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
@@ -1122,6 +1174,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
+        ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
     ]
     for suffix, target, attr, cast in env_map:
         raw_val = os.environ.get(env_var(suffix))

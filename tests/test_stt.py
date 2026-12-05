@@ -531,6 +531,7 @@ def test_onnx_transcript_preserves_trim_offset_and_drops_noise_segments(monkeypa
 
 @pytest.mark.parametrize(("text", "uncertain", "reject"), [
     ("Thanks for watching!", False, True), ("Bye.", True, True), ("Thank you.", True, True),
+    ("Thank you very much.", True, True), ("Thank you very much.", False, False),
     ("Bye.", False, False), ("Thank you.", False, False), ("UPS", True, False),
     ("Hello", True, False), ("Leave it at the gate", True, False),
     ("Thank you for the package.", True, False), ("Go, go!", False, False),
@@ -644,8 +645,142 @@ def test_parse_openai_segments():
     assert [(s.start_ms, s.end_ms, s.text) for s in segs] == [(0, 1250, " hello"), (2500, 3000, " world")]
     # Plain {"text": ...} (response_format=json servers) -> single whole-clip segment
     assert parse_openai_segments({"text": "hi"}, 2.0) == [SttSegment(0, 2000, "hi")]
+    assert parse_openai_segments({"text": "Thanks for watching!"}, 2.0) == []
     assert parse_openai_segments({"text": "  "}, 2.0) == []
     assert parse_openai_segments(["nope"], 2.0) == []
+
+    # Phantom 30 s window overrun hallucination ("Thank you." on a 4.5 s bird clip) must be
+    # dropped AND must NOT fall back to top-level data["text"].
+    phantom = {
+        "text": "Thank you.",
+        "segments": [
+            {
+                "start": 0.59,
+                "end": 30.57,
+                "text": "Thank you.",
+                "avg_logprob": -0.693,
+                "compression_ratio": 0.556,
+                "no_speech_prob": 0.0,
+            }
+        ],
+    }
+    assert parse_openai_segments(phantom, 4.5) == []
+
+    # All segments filtered as no-speech must NOT resurrect via top-level data["text"]
+    all_rejected = {
+        "text": "Leave it here.",
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "Leave it here.", "no_speech_prob": 0.85, "avg_logprob": -1.5}
+        ],
+    }
+    assert parse_openai_segments(all_rejected, 3.0) == []
+
+    # Confident in-bounds "Thank you." at a door is preserved
+    confident_thanks = {
+        "text": "Thank you.",
+        "segments": [
+            {
+                "start": 0.8,
+                "end": 1.6,
+                "text": "Thank you.",
+                "avg_logprob": -0.35,
+                "compression_ratio": 0.556,
+                "no_speech_prob": 0.02,
+            }
+        ],
+    }
+    assert parse_openai_segments(confident_thanks, 4.5) == [SttSegment(800, 1600, "Thank you.")]
+
+    # High compression_ratio / repetition loop is dropped
+    repetitive = {
+        "text": "go go go go go go go go",
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "go go go go go go go go", "compression_ratio": 3.1}
+        ],
+    }
+    assert parse_openai_segments(repetitive, 3.0) == []
+
+    # Long multi-window conversation with ordinary domain-vocabulary reuse across 108 s must NOT
+    # be rejected by whole-clip compression ratio (both with and without server compression_ratio).
+    base_sentences = [
+        "Leaving the delivery package on the front porch bench by the front door.",
+        "The delivery truck is parked near the front gate along the side driveway.",
+        "Please ring the front door bell if the delivery package needs a signature.",
+        "Stacking the heavy delivery box beside the porch railing out of the rain.",
+        "Checking the delivery label for the front porch drop near the driveway gate.",
+        "Bringing the next delivery box up the front porch steps from the truck.",
+    ]
+    delivery_sentences = [
+        f"{s[:-1]} for order number {100 + i}." for i, s in enumerate(base_sentences * 3)
+    ]
+    assert stt_mod._compression_ratio(" ".join(delivery_sentences)) > stt_mod.COMPRESSION_RATIO_THRESHOLD
+    for include_ratio in (True, False):
+        long_conv = {
+            "text": " ".join(delivery_sentences),
+            "segments": [
+                {
+                    "start": i * 6.0,
+                    "end": (i + 1) * 6.0,
+                    "text": text,
+                    "avg_logprob": -0.25,
+                    "no_speech_prob": 0.01,
+                    **({"compression_ratio": 1.02} if include_ratio else {}),
+                }
+                for i, text in enumerate(delivery_sentences)
+            ],
+        }
+        assert len(parse_openai_segments(long_conv, 108.0)) == 18
+
+    # A repetition loop inside one 30 s window drops only that window, keeping valid later speech
+    mixed_windows = {
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "Please wait."},
+            {"start": 2.0, "end": 4.0, "text": "Please wait."},
+            {"start": 4.0, "end": 6.0, "text": "Please wait."},
+            {"start": 6.0, "end": 8.0, "text": "Please wait."},
+            {"start": 32.0, "end": 34.5, "text": "Leave it at the porch."},
+        ]
+    }
+    assert parse_openai_segments(mixed_windows, 40.0) == [
+        SttSegment(32_000, 34_500, "Leave it at the porch.")
+    ]
+
+    # Out-of-clip copies (start >= duration_s) must not poison a valid in-clip cue
+    trailing_phantoms = {
+        "segments": [
+            {"start": 0.5, "end": 2.0, "text": "Please wait."},
+            {"start": 5.0, "end": 6.5, "text": "Please wait."},
+            {"start": 7.0, "end": 8.5, "text": "Please wait."},
+            {"start": 9.0, "end": 10.5, "text": "Please wait."},
+        ]
+    }
+    assert parse_openai_segments(trailing_phantoms, 4.5) == [SttSegment(500, 2000, "Please wait.")]
+
+    # Repetition loop crossing a 30 s wall-clock boundary (e.g., window resumed at 25 s) must be
+    # rejected both with Whisper's seek metadata and without it, while preserving unrelated speech.
+    cross_boundary_no_seek = {
+        "segments": [
+            {"start": 0.0, "end": 3.0, "text": "Hello there."},
+            {"start": 27.0, "end": 28.0, "text": "Please wait."},
+            {"start": 28.0, "end": 29.0, "text": "Please wait."},
+            {"start": 30.0, "end": 31.0, "text": "Please wait."},
+            {"start": 31.0, "end": 32.0, "text": "Please wait."},
+            {"start": 40.0, "end": 43.0, "text": "Leave it at the porch."},
+        ]
+    }
+    assert parse_openai_segments(cross_boundary_no_seek, 45.0) == [
+        SttSegment(0, 3000, "Hello there."),
+        SttSegment(40_000, 43_000, "Leave it at the porch."),
+    ]
+    cross_boundary_with_seek = {
+        "segments": [
+            {"seek": 2500, "start": 27.0, "end": 28.0, "text": "Please wait."},
+            {"seek": 2500, "start": 28.0, "end": 29.0, "text": "Please wait."},
+            {"seek": 2500, "start": 30.0, "end": 31.0, "text": "Please wait."},
+            {"seek": 2500, "start": 31.0, "end": 32.0, "text": "Please wait."},
+        ]
+    }
+    assert parse_openai_segments(cross_boundary_with_seek, 40.0) == []
 
 
 async def test_openai_compatible_backend_posts_wav(tmp_path):
@@ -766,9 +901,39 @@ def test_openvino_int8_encoder_failure_keeps_cpu_fallback(tmp_path, monkeypatch,
     assert "set stt.quantization to fp16 or fp32" in caplog.text
 
 
+def test_openvino_int8_encoder_skips_gpu_warning_when_acceleration_disabled(
+    tmp_path, monkeypatch, caplog
+):
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    from keystone.config import AccelerationConfig
+
+    t = WhisperOnnxTranscriber(
+        SttConfig(model_dir=str(tmp_path), quantization="int8"),
+        acceleration=AccelerationConfig(enabled=False, provider="auto"),
+    )
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [stt_mod.OPENVINO_EP, stt_mod.CPU_EP])
+    cpu = Mock()
+    cpu.get_providers.return_value = [stt_mod.CPU_EP]
+    create = Mock(side_effect=[cpu, cpu])
+    monkeypatch.setattr(ort, "InferenceSession", create)
+    with caplog.at_level("WARNING"):
+        t._load_sync()
+    assert t.status()["encoderProvider"] == t.status()["decoderProvider"] == stt_mod.CPU_EP
+    assert "set stt.quantization to fp16 or fp32" not in caplog.text
+
+
 def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     from tokenizers import Tokenizer
 
+    from keystone.ort_runtime import CPU_EP, OPENVINO_EP, guard_session
+
+    encoder = f"{OPENVINO_EP}(GPU)"
     t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="fp16"))
     (tmp_path / "generation_config.json").write_text("{}")
     monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
@@ -776,9 +941,9 @@ def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
     monkeypatch.setattr(t, "_init_vocab", lambda _: None)
     create = Mock(side_effect=[
-        (Mock(), "OpenVINOExecutionProvider(GPU)"),
+        (guard_session(Mock(), label="stt:test:encoder", provider=encoder), encoder),
         RuntimeError("Subgraph output (logits) is an outer scope value being returned directly."),
-        (Mock(), "CPUExecutionProvider"),
+        (guard_session(Mock(), label="stt:test:decoder", provider=CPU_EP), CPU_EP),
     ])
     monkeypatch.setattr(stt_mod, "create_onnx_session", create)
     t._load_sync()

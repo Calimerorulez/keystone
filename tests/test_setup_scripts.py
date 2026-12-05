@@ -3,6 +3,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -51,6 +52,8 @@ def setup_env(monkeypatch):
         "KEYSTONE_FACES_ENABLED",
         "KEYSTONE_AIPORT_ENABLED",
         "KEYSTONE_WEB_BIND_HOST",
+        "KEYSTONE_ACCEL",
+        "KEYSTONE_ACCEL_FFMPEG_DEVICE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -404,6 +407,301 @@ def _source_install_lib() -> str:
     )
 
 
+def _fake_intel_gpu(tmp_path):
+    dri = tmp_path / "dev/dri"
+    drm = tmp_path / "sys/class/drm"
+    dri.mkdir(parents=True)
+    for node in ("renderD128", "renderD129", "card1"):
+        (dri / node).touch()
+    for node, vendor in (("renderD128", "0x1002"), ("renderD129", "0x8086")):
+        device = drm / node / "device"
+        device.mkdir(parents=True)
+        (device / "vendor").write_text(vendor + "\n", encoding="utf-8")
+    (drm / "renderD129/device/drm/card1").mkdir(parents=True)
+    return dri, drm
+
+
+@pytest.mark.parametrize(("architecture", "found"), [("x86_64", True), ("aarch64", False)])
+def test_detect_intel_render_node(tmp_path, architecture, found):
+    dri, drm = _fake_intel_gpu(tmp_path)
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { printf 'Linux %s\n' "$ARCH"; }
+keystone_intel_render_node "$1" "$2"
+''', "bash", str(dri), str(drm)],
+        env={**os.environ, "ARCH": architecture},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (0 if found else 1)
+    assert result.stdout.strip() == (str(dri / "renderD129") if found else "")
+
+
+@pytest.mark.parametrize(
+    ("mode", "preinstalled", "expected"), [
+        ("", False, "cpu"),
+        ("intel", False, "intel"),
+        ("openvino", False, "intel"),
+        ("", True, "intel"),
+        ("auto", True, "intel"),
+        ("cpu", True, "cpu"),
+    ],
+)
+def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, preinstalled, expected):
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    marker = '\n[ -x "$VENV/bin/python" ]'
+    _, start, tail = installer.partition(marker)
+    body, end, _ = tail.partition("\nwrite_unit\n")
+    assert start and end
+    venv = _make_fake_venv(tmp_path)
+    pip = venv / "bin/pip"
+    pip.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = show ]; then test "$PREINSTALLED" = true; exit $?; fi\n'
+        'printf "pip %s\\n" "$*" >>"$TRACE"\n',
+        encoding="utf-8",
+    )
+    pip.chmod(0o755)
+    config_path = tmp_path / "config.yaml"
+    original = f'controller:\n  host: "{CONTROLLER}"\n# Keep existing settings verbatim.\n'
+    if preinstalled:
+        config_path.write_text(original, encoding="utf-8")
+
+    trace = tmp_path / "trace"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { echo "Linux x86_64"; }
+ask() { die "Unexpected prompt"; }
+keystone_intel_render_node() { return 1; }
+apt-cache() {
+    if [ "$2" = libze-intel-gpu1 ]; then echo "  Candidate: (none)"
+    else echo "  Candidate: 1"; fi
+}
+apt-get() { printf 'apt-get %s\n' "$*" >>"$TRACE"; }
+getent() { [ "$1" = group ]; }
+install() { mkdir -p "${@: -1}"; }
+runuser() { shift 3; "$@"; }
+usermod() { printf 'usermod %s\n' "$*" >>"$TRACE"; }
+write_if_changed() { cat >"$1"; }
+''' + start + body + end],
+        env={
+            **os.environ,
+            **({"KEYSTONE_ACCEL": mode} if mode else {}),
+            "PREINSTALLED": str(preinstalled).lower(),
+            "TRACE": str(trace),
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "CONFIG": str(config_path),
+            "STATE_DIR": str(tmp_path / "state"),
+            "UNIT": str(tmp_path / "keystone.service"),
+            "ADMIN_URL": "postgresql:///postgres",
+            "KEYSTONE_CONTROLLER_IP": CONTROLLER,
+            "KEYSTONE_VISION_PROVIDER": "disabled",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    base_install = f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]"
+    actions = trace.read_text(encoding="utf-8").splitlines()
+    unit = (tmp_path / "keystone.service").read_text(encoding="utf-8")
+    assert "User=keystone\n" in unit
+    assert "NoNewPrivileges=true\n" in unit
+    if expected == "intel":
+        with (REPO / "pyproject.toml").open("rb") as file:
+            requirements = tomllib.load(file)["project"]["optional-dependencies"]["openvino"]
+        req_str = " ".join(requirements)
+        assert actions[:2] == [
+            "apt-get install -y -qq --no-install-recommends "
+            "intel-media-va-driver intel-opencl-icd ocl-icd-libopencl1 libva-drm2",
+            base_install,
+        ]
+        assert actions[2].startswith("pip download --quiet --disable-pip-version-check --dest ")
+        assert actions[2].endswith(f" {req_str}")
+        wheel_dir = actions[2].split("--dest ", 1)[1].split(" ", 1)[0]
+        assert actions[3:] == [
+            "pip uninstall -y onnxruntime",
+            f"pip install --quiet --disable-pip-version-check --no-index --find-links {wheel_dir} --force-reinstall {req_str}",
+            "usermod -aG render keystone",
+            "usermod -aG video keystone",
+        ]
+        assert "libze-intel-gpu1 is unavailable" in result.stderr
+        assert "SupplementaryGroups=render video\n" in unit
+        assert (tmp_path / "state/intel/openvino_telemetry").read_text(encoding="ascii") == "0\n"
+    else:
+        assert actions == (
+            [
+                "pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry",
+                base_install,
+            ]
+            if preinstalled else [base_install]
+        )
+        assert "SupplementaryGroups=" not in unit
+        assert not (tmp_path / "state/intel/openvino_telemetry").exists()
+    if preinstalled:
+        assert config_path.read_text(encoding="utf-8") == original
+    else:
+        assert load_config(config_path).acceleration.ffmpeg_hwaccel == "auto"
+
+
+def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
+    venv = _make_fake_venv(tmp_path)
+    pip = venv / "bin/pip"
+    pip.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = show ]; then\n'
+        '  shift\n'
+        '  for pkg in "$@"; do [ "$pkg" = openvino ] && exit 0; done\n'
+        '  exit 1\n'
+        'fi\n'
+        'printf "pip %s\\n" "$*" >>"$TRACE"\n',
+        encoding="utf-8",
+    )
+    pip.chmod(0o755)
+    trace = tmp_path / "trace"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + "\ninstall_keystone_packages\n"],
+        env={
+            **os.environ,
+            "TRACE": str(trace),
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "accel_mode": "cpu",
+            "has_openvino": "false",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert trace.read_text(encoding="utf-8").splitlines() == [
+        "pip uninstall -y openvino openvino-telemetry",
+        f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]",
+    ]
+
+
+def test_disable_openvino_telemetry_ignores_symlinks(tmp_path):
+    state_dir = tmp_path / "state"
+    outside = tmp_path / "outside"
+    state_dir.mkdir()
+    outside.mkdir()
+    (state_dir / "intel").symlink_to(outside)
+    subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            _source_install_lib()
+            + '\ninstall() { mkdir -p "${@: -1}"; }\nrunuser() { shift 3; "$@"; }\ndisable_openvino_telemetry\n',
+        ],
+        env={**os.environ, "STATE_DIR": str(state_dir)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert not (outside / "openvino_telemetry").exists()
+
+
+def test_install_startup_failure_reports_signal_crash(tmp_path):
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    _, start, tail = installer.partition("\nif ! $healthy; then\n")
+    block, end, _ = tail.partition("\nfi\n")
+    assert start and end
+    snippet = _source_install_lib() + r'''
+journalctl() { echo "keystone[123]: free(): invalid next size (fast)"; }
+systemctl() {
+    case "$*" in
+        *"-p Result"*) echo "signal" ;;
+        *"-p ExecMainStatus"*) echo "6" ;;
+    esac
+}
+healthy=false
+version="Keystone 0.1.6"
+CONFIG="/etc/keystone/config.yaml"
+''' + start + block + end
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "crashed during startup (systemd Result=signal, status=6)" in result.stderr
+    assert "KEYSTONE_ACCEL=cpu" in result.stderr
+    assert "Check controller.host" not in result.stderr
+
+
+def test_native_install_keeps_cpu_wheel_when_openvino_download_fails(tmp_path):
+    venv = _make_fake_venv(tmp_path)
+    pip = venv / "bin/pip"
+    pip.write_text(
+        '#!/bin/sh\n'
+        'printf "pip %s\\n" "$*" >>"$TRACE"\n'
+        'if [ "$1" = download ]; then exit 1; fi\n',
+        encoding="utf-8",
+    )
+    pip.chmod(0o755)
+    trace = tmp_path / "trace"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + "\ninstall_keystone_packages\n"],
+        env={
+            **os.environ,
+            "TRACE": str(trace),
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "accel_mode": "intel",
+            "has_openvino": "false",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "keeping the installed CPU runtime" in result.stderr
+    actions = trace.read_text(encoding="utf-8").splitlines()
+    assert len(actions) == 2
+    assert actions[0] == f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]"
+    assert actions[1].startswith("pip download ")
+    assert not any("uninstall" in line for line in actions)
+
+
+@pytest.mark.parametrize(("answer", "device"), [("", "/dev/dri/renderD129"), ("n", "/dev/dri/renderD128")])
+def test_interactive_installer_offers_intel_gpu(tmp_path, answer, device):
+    config_path = tmp_path / "config.yaml"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+ask() {
+    case "$1" in
+        *IPv4*) printf '192.0.2.10' ;;
+        *'Intel GPU'*) printf '%s\n' "$1" >&2; printf '%s' "$ANSWER" ;;
+        *) printf '' ;;
+    esac
+}
+keystone_intel_render_node() { printf '/dev/dri/renderD129\n'; }
+write_if_changed() { cat >"$1"; }
+keystone_collect_setup "$VENV/bin/python"
+write_config
+'''],
+        env={
+            **os.environ,
+            "VENV": str(_make_fake_venv(tmp_path)),
+            "SRC_DIR": str(REPO),
+            "CONFIG": str(config_path),
+            "KEYSTONE_VISION_PROVIDER": "disabled",
+            "ANSWER": answer,
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Enable Intel GPU acceleration (OpenVINO + VA-API) [Y/n]" in result.stderr
+    accel = load_config(config_path).acceleration
+    assert accel.ffmpeg_hwaccel == "auto"
+    assert accel.ffmpeg_device == device
+
+
 @pytest.mark.parametrize(("vision_env", "provider", "base_url"), VISION_ENV_CASES)
 def test_install_config_generation(tmp_path, vision_env, provider, base_url):
     # Exercise the real writer against the repo template without running the system installer.
@@ -413,6 +711,7 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
         'ask() { die "Unexpected setup prompt"; }\n'
         'ask_secret() { die "Unexpected secret prompt"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
+        'keystone_collect_setup "$VENV/bin/python"\n'
         "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
@@ -447,6 +746,7 @@ def test_install_config_generation_with_feature_env_and_api_key(tmp_path):
         'ask() { die "Unexpected setup prompt"; }\n'
         'ask_secret() { die "Unexpected secret prompt"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
+        'keystone_collect_setup "$VENV/bin/python"\n'
         "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
@@ -501,6 +801,7 @@ def test_install_config_generation_cloud_guards_and_missing_api_key_line(tmp_pat
         'ask() { die "Unexpected setup prompt"; }\n'
         'ask_secret() { die "Unexpected secret prompt"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
+        'keystone_collect_setup "$VENV/bin/python"\n'
         "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
@@ -555,6 +856,7 @@ def test_install_config_generation_interactive_defaults(tmp_path):
         'ask() { local line=""; IFS= read -r line <&3 || true; printf "%s" "$line"; }\n'
         'ask_secret() { ask "$1"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
+        'keystone_collect_setup "$VENV/bin/python"\n'
         "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
@@ -599,6 +901,7 @@ def test_install_config_generation_interactive_lan_dashboard(tmp_path):
         'ask() { local line=""; IFS= read -r line <&3 || true; printf "%s" "$line"; }\n'
         'ask_secret() { ask "$1"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
+        'keystone_collect_setup "$VENV/bin/python"\n'
         "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
@@ -656,6 +959,7 @@ def test_install_template_without_web_section(tmp_path):
         'ask() { die "Unexpected setup prompt"; }\n'
         'ask_secret() { die "Unexpected secret prompt"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
+        'keystone_collect_setup "$VENV/bin/python"\n'
         "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
@@ -690,19 +994,101 @@ def test_proxmox_lxc_export_tolerates_unset_web_bind_host():
     assert result.stdout == ""
 
 
-def test_install_status_readback_ignores_shell_vision_env(tmp_path):
+@pytest.mark.parametrize(
+    ("mode", "legacy", "forwarded"),
+    [("intel", False, "intel"), ("auto", False, "intel"),
+     ("openvino", True, "intel"), ("cpu", False, "cpu")],
+)
+def test_proxmox_forwards_accel_and_maps_guest_device_groups(tmp_path, mode, legacy, forwarded):
+    dri, drm = _fake_intel_gpu(tmp_path)
+    for name in ("install.sh", "proxmox-lxc.sh"):
+        original = (SCRIPTS / name).read_text(encoding="utf-8")
+        (tmp_path / name).write_text(
+            original.replace("/sys/class/drm", str(drm)).replace("/dev/dri", str(dri)),
+            encoding="utf-8",
+        )
+    trace = tmp_path / "pct.log"
+    forwarded_env = tmp_path / "container.env"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", r'''
+id() { echo 0; }
+uname() { echo 'Linux x86_64'; }
+dpkg() { echo amd64; }
+pvesm() { printf 'Name Type Status\nlocal dir active\n'; }
+pveam() {
+    case "$1" in
+        available) echo 'system debian-13-standard_13.0-1_amd64.tar.zst' ;;
+        list) echo 'local:vztmpl/debian-13-standard_13.0-1_amd64.tar.zst' ;;
+    esac
+}
+python3() { "$PYTHON" "$@"; }
+pct() {
+    printf '%s\n' "$*" >>"$TRACE"
+    case "$*" in
+        'exec 100 -- getent group render') echo 'render:x:993:' ;;
+        'exec 100 -- getent group video') echo 'video:x:44:' ;;
+        'set 100 --dev0 '*)
+            if [ "$LEGACY" = true ]; then echo 'Unknown option: dev0' >&2; return 1; fi
+            ;;
+        'push 100 '*'/root/.keystone-setup.env --perms 0600') cp "$3" "$FORWARDED_ENV" ;;
+    esac
+}
+source "$1"
+''', "bash", str(tmp_path / "proxmox-lxc.sh")],
+        env={
+            **os.environ,
+            "KEYSTONE_CTID": "100",
+            "KEYSTONE_STORAGE": "local-lvm",
+            "KEYSTONE_CONTROLLER_IP": CONTROLLER,
+            "KEYSTONE_VISION_PROVIDER": "disabled",
+            "KEYSTONE_INSTALL_SCRIPT": str(tmp_path / "install.sh"),
+            "KEYSTONE_ACCEL": mode,
+            "PYTHON": sys.executable,
+            "TRACE": str(trace),
+            "LEGACY": str(legacy).lower(),
+            "FORWARDED_ENV": str(forwarded_env),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    environment = forwarded_env.read_text(encoding="utf-8")
+    calls = trace.read_text(encoding="utf-8").splitlines()
+    assert f"export KEYSTONE_ACCEL={forwarded}\n" in environment
+    assert any("--unprivileged 1" in call for call in calls)
+    assert "exec 100 -- env KEYSTONE_SETUP_ENV=/root/.keystone-setup.env bash /root/keystone-install.sh" in calls
+    if forwarded == "intel":
+        render = dri / "renderD129"
+        assert f"export KEYSTONE_ACCEL_FFMPEG_DEVICE={render}\n" in environment
+        mapping = calls.index(f"set 100 --dev0 {render},gid=993,mode=0660")
+        assert calls.index("exec 100 -- getent group render") < calls.index("shutdown 100 --timeout 30") < mapping
+        assert "start 100" in calls[mapping + 1:]
+        if legacy:
+            assert "Unknown option: dev0" in result.stderr
+            assert "configure an unprivileged LXC device mapping" in result.stderr
+        else:
+            assert f"set 100 --dev1 {dri / 'card1'},gid=44,mode=0660" in calls
+    else:
+        assert all("--dev0" not in call for call in calls)
+        assert "KEYSTONE_ACCEL_FFMPEG_DEVICE=" not in environment
+
+
+@pytest.mark.parametrize(
+    ("peers", "expected_peers"), [([], ""), (["192.0.2.1", "2001:db8::/64"], "192.0.2.1/32,2001:db8::/64")]
+)
+def test_install_config_readback_ignores_shell_env_and_reads_trusted_peers(tmp_path, peers, expected_peers):
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
     _, start, tail = installer.partition(
-        "\nread -r controller web_host web_port web_enabled vision_provider < <("
+        "\nread -r controller web_host web_port web_enabled vision_provider trusted_peers < <("
     )
     line_end = tail.find('|| die "Could not read $CONFIG."')
     assert start and line_end != -1
-    snippet = f"{start}{tail[:line_end]}|| exit 1\nprintf '%s\\n' \"$vision_provider\"\n"
+    snippet = f"{start}{tail[:line_end]}|| exit 1\nprintf '%s|%s\\n' \"$vision_provider\" \"$trusted_peers\"\n"
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"state_dir: {tmp_path / 'state'}\n"
-        f'controller:\n  host: "{CONTROLLER}"\n'
+        f'controller:\n  host: "{CONTROLLER}"\n  trusted_peers: {peers!r}\n'
         'device:\n  advertise_ip: "192.0.2.11"\n'
         "vision:\n  provider: ollama\n  base_url: http://192.0.2.30:11434\n",
         encoding="utf-8",
@@ -721,7 +1107,7 @@ def test_install_status_readback_ignores_shell_vision_env(tmp_path):
         text=True,
         check=True,
     )
-    assert result.stdout.strip() == "ollama"
+    assert result.stdout.strip() == f"ollama|{expected_peers}"
 
 
 @pytest.mark.parametrize("provider", ["disabled", "openai-compatible"])
@@ -857,3 +1243,29 @@ def test_proxmox_lxc_memory_sizing(extra_env, expected_memory):
         check=True,
     )
     assert result.stdout.strip() == expected_memory
+
+
+@pytest.mark.parametrize(
+    ("host", "peers", "expected"),
+    [
+        (CONTROLLER, "", [f"{CONTROLLER}/32"]),
+        # A console that routes Keystone's VLAN connects from its address on that VLAN.
+        (CONTROLLER, "192.0.2.1/32,2001:db8::/64", [f"{CONTROLLER}/32", "192.0.2.1/32", "2001:db8::/64"]),
+        ("2001:db8::10", "", ["2001:db8::10/128"]),
+        ("protect.example", "", ["protect.example"]),
+    ],
+)
+def test_install_pg_hba_block_allows_controller_and_trusted_peers(tmp_path, host, peers, expected):
+    snippet = _source_install_lib() + f"keystone_pg_hba_block {shlex.quote(host)} {shlex.quote(peers)}\n"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        env={**os.environ, "VENV": str(_make_fake_venv(tmp_path))},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith("# BEGIN keystone") and lines[-1] == "# END keystone"
+    assert lines[1:-1] == [
+        f"hostssl unifi-protect   unifi-protect   {source}   scram-sha-256" for source in expected
+    ]

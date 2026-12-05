@@ -21,6 +21,9 @@
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
 #   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
+#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
+#                             Unset: preserve OpenVINO on upgrades, offer Intel on interactive installs,
+#                             or use CPU packages for new non-interactive installs.
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
@@ -56,9 +59,73 @@ write_if_changed() {
   rm -f "$tmp"
 }
 
+ask_yn() {
+  local prompt=$1 default=$2 hint answer
+  if [ "$default" = true ]; then hint="Y/n"; else hint="y/N"; fi
+  while true; do
+    answer=$(ask "  $prompt [$hint]: ")
+    case "$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')" in
+      "") printf '%s' "$default"; return 0 ;;
+      y | yes) printf 'true'; return 0 ;;
+      n | no) printf 'false'; return 0 ;;
+      *) printf '  Please enter y or n.\n' >&2 ;;
+    esac
+  done
+}
+
+keystone_intel_render_node() {
+  local dri=${1:-/dev/dri} drm=${2:-/sys/class/drm} node vendor
+  [ "$(uname -sm)" = "Linux x86_64" ] || return 1
+  for node in "$dri"/renderD*; do
+    [ -e "$node" ] || continue
+    if read -r vendor <"$drm/${node##*/}/device/vendor" && [ "$vendor" = 0x8086 ]; then
+      printf '%s\n' "$node"
+      return 0
+    fi 2>/dev/null
+  done
+  return 1
+}
+
+keystone_resolve_accel() {
+  local interactive=$1 has_openvino=$2 requested=${KEYSTONE_ACCEL:-}
+  accel_mode=cpu
+  accel_render_node=""
+  case "$requested" in
+    cpu) return 0 ;;
+    "" | auto | intel | openvino) ;;
+    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, or auto)." ;;
+  esac
+  if [ "$has_openvino" = true ]; then
+    requested=intel
+  elif [ -z "$requested" ] && [ "$interactive" = 0 ]; then
+    return 0
+  fi
+
+  accel_render_node=$(keystone_intel_render_node) || true
+  case "$requested" in
+    intel | openvino)
+      if [ "$has_openvino" = true ] || [ -n "$accel_render_node" ] || [ "$(uname -sm)" = "Linux x86_64" ]; then
+        accel_mode=intel
+      else
+        printf 'Intel GPU setup requires Linux x86_64. Using CPU packages.\n' >&2
+      fi
+      ;;
+    auto)
+      if [ -n "$accel_render_node" ]; then accel_mode=intel; fi
+      ;;
+    "")
+      if [ -n "$accel_render_node" ] &&
+        [ "$(ask_yn "Enable Intel GPU acceleration (OpenVINO + VA-API)" true)" = true ]; then
+        accel_mode=intel
+      fi
+      ;;
+  esac
+}
+
 # Shared by install.sh and proxmox-lxc.sh (sourced with KEYSTONE_INSTALL_LIB_ONLY=1).
 # Populates controller, vision_provider, vision_url, vision_model, vision_api_key,
-# stt_enabled, lpr_enabled, enhance_enabled, faces_enabled, aiport_enabled, and web_bind_host.
+# stt_enabled, lpr_enabled, enhance_enabled, faces_enabled, aiport_enabled, web_bind_host,
+# accel_mode, and accel_render_node.
 keystone_collect_setup() {
   local py=${1:-python3}
   local env_controller=0 env_vision=0 interactive=1 choice
@@ -81,20 +148,6 @@ keystone_collect_setup() {
       0 | false | no | off | n) printf 'false' ;;
       *) die "Invalid boolean for $1: '$2' (expected true or false)." ;;
     esac
-  }
-
-  _ask_yn() {
-    local prompt=$1 default=$2 hint answer
-    if [ "$default" = true ]; then hint="Y/n"; else hint="y/N"; fi
-    while true; do
-      answer=$(ask "  $prompt [$hint]: ")
-      case "$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')" in
-        "") printf '%s' "$default"; return 0 ;;
-        y | yes) printf 'true'; return 0 ;;
-        n | no) printf 'false'; return 0 ;;
-        *) printf '  Please enter y or n.\n' >&2 ;;
-      esac
-    done
   }
 
   if [ -n "${KEYSTONE_CONTROLLER_IP:-}" ]; then
@@ -235,7 +288,7 @@ keystone_collect_setup() {
     if [ -n "$raw" ]; then
       _parse_bool "$env_name" "$raw"
     elif [ "$interactive" = 1 ]; then
-      _ask_yn "$label" "$default_yn"
+      ask_yn "$label" "$default_yn"
     else
       printf 'false'
     fi
@@ -251,17 +304,15 @@ keystone_collect_setup() {
     web_bind_host=$("$py" -c 'import ipaddress, sys; print(ipaddress.ip_address(sys.argv[1].strip()))' "$KEYSTONE_WEB_BIND_HOST" 2>/dev/null) ||
       die "Invalid KEYSTONE_WEB_BIND_HOST: '$KEYSTONE_WEB_BIND_HOST' (expected an IP address such as 127.0.0.1 or 0.0.0.0)."
   elif [ "$interactive" = 1 ]; then
-    if [ "$(_ask_yn "Expose status dashboard on LAN (0.0.0.0:8088; no login, shows recent events)" false)" = true ]; then
+    if [ "$(ask_yn "Expose status dashboard on LAN (0.0.0.0:8088; no login, shows recent events)" false)" = true ]; then
       web_bind_host="0.0.0.0"
     fi
   fi
+  keystone_resolve_accel "$interactive" "${2:-false}"
 }
 
 write_config() {
-  local controller vision_provider vision_url vision_model vision_api_key
-  local stt_enabled lpr_enabled enhance_enabled faces_enabled aiport_enabled web_bind_host contents
-
-  keystone_collect_setup "$VENV/bin/python"
+  local contents
 
   # Pass values via environment rather than argv so API keys stay out of process listings.
   contents=$(
@@ -276,6 +327,8 @@ write_config() {
     _KS_FACES="$faces_enabled" \
     _KS_AIPORT="$aiport_enabled" \
     _KS_WEB_BIND_HOST="$web_bind_host" \
+    _KS_ACCEL="$accel_mode" \
+    _KS_RENDER_NODE="${KEYSTONE_ACCEL_FFMPEG_DEVICE:-$accel_render_node}" \
     "$VENV/bin/python" - "$SRC_DIR/config.example.yaml" <<'PY'
 import os
 import re
@@ -344,12 +397,146 @@ if re.search(r"(?m)^web:\n", contents):
 elif bind_host != "127.0.0.1":
     separator = "" if contents.endswith("\n") else "\n"
     contents = f"{contents}{separator}\nweb:\n  bind_host: {bind_yaml}\n"
+if os.environ["_KS_ACCEL"] == "intel":
+    contents = set_field(contents, "acceleration", "ffmpeg_hwaccel", "auto")
+    if node := os.environ["_KS_RENDER_NODE"]:
+        contents = set_field(contents, "acceleration", "ffmpeg_device", quote(node))
 
 print(contents, end="")
 PY
   )
   mkdir -p "$(dirname "$CONFIG")"
   printf '%s\n' "$contents" | write_if_changed "$CONFIG" 0640 root:keystone
+}
+
+install_keystone_packages() {
+  local pip="$VENV/bin/pip" requirements requirement wheel_dir=""
+  local openvino_args=()
+  if [ "$accel_mode" = intel ]; then
+    requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as file:
+    print(*tomllib.load(file)["project"]["optional-dependencies"]["openvino"], sep="\n")
+PY
+    )
+    while IFS= read -r requirement; do openvino_args+=("$requirement"); done <<<"$requirements"
+  elif [ "$has_openvino" = true ]; then
+    # Either onnxruntime wheel's uninstall can remove files owned by the other;
+    # also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
+    "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry
+  elif "$pip" show openvino openvino-telemetry >/dev/null 2>&1; then
+    # Remove lingering standalone OpenVINO packages without touching a working CPU onnxruntime.
+    "$pip" uninstall -y openvino openvino-telemetry
+  fi
+  "$pip" install --quiet --disable-pip-version-check --upgrade "${SRC_DIR}[mqtt]"
+  if [ "$accel_mode" = intel ]; then
+    # Download OpenVINO wheels first so a missing wheel (e.g. unsupported Python version)
+    # never leaves the environment without the working CPU onnxruntime wheel.
+    wheel_dir=$(mktemp -d)
+    if ! "$pip" download --quiet --disable-pip-version-check --dest "$wheel_dir" "${openvino_args[@]}"; then
+      rm -rf "$wheel_dir"
+      die "Could not download OpenVINO packages for $("$VENV/bin/python" --version 2>&1); keeping the installed CPU runtime. Re-run with KEYSTONE_ACCEL=cpu to install without OpenVINO."
+    fi
+    # Removing the CPU wheel deletes shared files even when OpenVINO is already installed.
+    "$pip" uninstall -y onnxruntime
+    "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" --force-reinstall "${openvino_args[@]}"
+    rm -rf "$wheel_dir"
+  fi
+}
+
+install_intel_drivers() {
+  [ "$(uname -sm)" = "Linux x86_64" ] || return 0
+  local package candidate
+  local packages=()
+  for package in intel-media-va-driver intel-opencl-icd libze-intel-gpu1 ocl-icd-libopencl1 libva-drm2; do
+    candidate=$(LC_ALL=C apt-cache policy "$package" | awk '$1 == "Candidate:" {print $2}')
+    if [ -n "$candidate" ] && [ "$candidate" != "(none)" ]; then
+      packages+=("$package")
+    else
+      printf 'Intel GPU package %s is unavailable in the configured APT repositories.\n' "$package" >&2
+    fi
+  done
+  if [ "${#packages[@]}" -gt 0 ]; then
+    apt-get install -y -qq --no-install-recommends "${packages[@]}" >/dev/null
+  fi
+}
+
+disable_openvino_telemetry() {
+  local state_dir=${STATE_DIR:-/var/lib/keystone}
+  local consent_dir="$state_dir/intel"
+  local consent_file="$consent_dir/openvino_telemetry"
+  [ -L "$state_dir" ] && return 0
+  [ -d "$state_dir" ] || install -d -m 0700 -o keystone -g keystone "$state_dir"
+  (cd / && runuser -u keystone -- sh -euC -c '
+    consent_dir=$1
+    consent_file=$2
+    [ -L "$consent_dir" ] && exit 0
+    [ -e "$consent_file" ] || [ -L "$consent_file" ] && exit 0
+    mkdir -p -m 0750 "$consent_dir"
+    printf "0\n" >"$consent_file"
+    chmod 0640 "$consent_file"
+  ' sh "$consent_dir" "$consent_file") || true
+}
+
+write_unit() {
+  local group supplementary_groups=""
+  if [ "$accel_mode" = intel ]; then
+    for group in render video; do
+      if getent group "$group" >/dev/null; then
+        usermod -aG "$group" keystone
+        supplementary_groups+="${supplementary_groups:+ }$group"
+      fi
+    done
+  fi
+
+  # Settings this script manages for Keystone; config.yaml can't override them.
+  write_if_changed "$UNIT" 0644 root:root <<EOF || true
+[Unit]
+Description=Keystone, a virtual AI Key and AI Port for UniFi Protect
+Documentation=https://github.com/seeARMS/keystone
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+User=keystone
+Group=keystone
+${supplementary_groups:+SupplementaryGroups=$supplementary_groups}
+Environment=KEYSTONE_CONFIG=$CONFIG
+Environment=KEYSTONE_STATE_DIR=/var/lib/keystone
+Environment=KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true
+Environment="KEYSTONE_DEVICE_POSTGRES_ADMIN_URL=$ADMIN_URL"
+ExecStart=$VENV/bin/keystone run
+Restart=on-failure
+RestartSec=5
+StateDirectory=keystone
+StateDirectoryMode=0700
+# Binds the AI Port's adoption port, 443, without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# keystone_pg_hba_block HOST PEERS: prints the managed pg_hba.conf block for controller.host
+# and the comma-separated controller.trusted_peers CIDRs. When the console also routes
+# Keystone's VLAN, Protect connects from its address on that VLAN, not from controller.host.
+keystone_pg_hba_block() {
+  local cidr
+  case "$1" in
+    */*) cidr=$1 ;;
+    *:*) cidr=$1/128 ;;
+    *[!0-9.]*) cidr=$1 ;;  # a hostname
+    *) cidr=$1/32 ;;
+  esac
+  printf '%s\n' "# BEGIN keystone: managed by install.sh from controller.host and controller.trusted_peers. Add other rules outside this block." \
+    "hostssl unifi-protect   unifi-protect   $cidr   scram-sha-256"
+  KEYSTONE_CONTROLLER_TRUSTED_PEERS=$2 "$VENV/bin/python" -I -m keystone.peer_networks  # same rules as Docker
+  printf '%s\n' "# END keystone"
 }
 
 if [ "${KEYSTONE_INSTALL_LIB_ONLY:-0}" = 1 ]; then
@@ -420,48 +607,35 @@ else
   fi
 fi
 [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
-"$VENV/bin/pip" install --quiet --disable-pip-version-check --upgrade "${SRC_DIR}[mqtt]"
+has_openvino=false
+if "$VENV/bin/pip" show onnxruntime-openvino >/dev/null 2>&1; then
+  has_openvino=true
+fi
+if [ ! -f "$CONFIG" ]; then
+  keystone_collect_setup "$VENV/bin/python" "$has_openvino"
+else
+  keystone_resolve_accel 0 "$has_openvino"
+fi
+if [ "$accel_mode" = intel ]; then
+  say "Installing Intel GPU runtime packages"
+  install_intel_drivers
+  disable_openvino_telemetry
+fi
+install_keystone_packages
 
 if [ ! -f "$CONFIG" ]; then
   say "Writing $CONFIG"
   write_config
 fi
 
-# Settings this script manages for Keystone; config.yaml can't override them.
-write_if_changed "$UNIT" 0644 root:root <<EOF || true
-[Unit]
-Description=Keystone, a virtual AI Key and AI Port for UniFi Protect
-Documentation=https://github.com/seeARMS/keystone
-After=network-online.target postgresql.service
-Wants=network-online.target postgresql.service
-
-[Service]
-User=keystone
-Group=keystone
-Environment=KEYSTONE_CONFIG=$CONFIG
-Environment=KEYSTONE_STATE_DIR=/var/lib/keystone
-Environment=KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true
-Environment="KEYSTONE_DEVICE_POSTGRES_ADMIN_URL=$ADMIN_URL"
-ExecStart=$VENV/bin/keystone run
-Restart=on-failure
-RestartSec=5
-StateDirectory=keystone
-StateDirectoryMode=0700
-# Binds the AI Port's adoption port, 443, without running as root.
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
+write_unit
 
 # Read settings back through Keystone's own loader with a clean environment so shell
 # KEYSTONE_* variables can't differ from what the systemd unit will actually load.
-read -r controller web_host web_port web_enabled vision_provider < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
+read -r controller web_host web_port web_enabled vision_provider trusted_peers < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
 from keystone.config import load_config
 c = load_config()
-print(c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower())
+print(c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower(), ",".join(c.controller.trusted_peers))
 ') || die "Could not read $CONFIG."
 
 say "Setting up PostgreSQL $pg_major/$pg_cluster for Find Anything"
@@ -475,17 +649,9 @@ ssl_min_protocol_version = 'TLSv1.2'
 ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'
 ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'
 EOF
-case "$controller" in
-  */*) cidr=$controller ;;
-  *:*) cidr=$controller/128 ;;
-  *[!0-9.]*) cidr=$controller ;;  # a hostname
-  *) cidr=$controller/32 ;;
-esac
 {
   sed '/^# BEGIN keystone/,/^# END keystone/d' "$pg_conf/pg_hba.conf"
-  printf '%s\n' "# BEGIN keystone: managed by install.sh from controller.host. Add other rules outside this block." \
-    "hostssl unifi-protect   unifi-protect   $cidr   scram-sha-256" \
-    "# END keystone"
+  keystone_pg_hba_block "$controller" "$trusted_peers"
 } | write_if_changed "$pg_conf/pg_hba.conf" 0640 postgres:postgres && restart_pg=true
 if $restart_pg; then
   systemctl restart "postgresql@$pg_major-$pg_cluster"
@@ -531,12 +697,18 @@ ip=$(hostname -I | awk '{print $1}')
 version=$("$VENV/bin/keystone" --version)
 if ! $healthy; then
   journalctl -u keystone -n 20 --no-pager || true
-  die "$version is installed but didn't start. Check controller.host in $CONFIG, then: journalctl -u keystone -f"
+  service_result=$(systemctl show -p Result --value keystone 2>/dev/null || true)
+  service_status=$(systemctl show -p ExecMainStatus --value keystone 2>/dev/null || true)
+  if [ "$service_result" = signal ] || [ "$service_result" = core-dump ]; then
+    die "$version crashed during startup (systemd Result=$service_result, status=$service_status). Check the journal output above; if you enabled Intel GPU acceleration on an unsupported GPU (such as Intel Gen 9/9.5 UHD 630), re-run with KEYSTONE_ACCEL=cpu. Full logs: journalctl -u keystone -n 100 --no-pager"
+  fi
+  die "$version is installed but didn't start (systemd Result=${service_result:-unknown}, status=${service_status:-unknown}). Check the journal output above and controller.host in $CONFIG, then: journalctl -u keystone -f"
 fi
 say "$version is running on $ip"
 env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<'PY'
 import sys
 from keystone.config import load_config
+from keystone.ort_runtime import openvino_available
 
 config_path, ip = sys.argv[1], sys.argv[2]
 c = load_config()
@@ -545,6 +717,14 @@ emb_backend = (c.embeddings.backend or "clip").lower()
 emb_label = "CLIP" if emb_backend == "clip" else emb_backend
 
 print(f"\nWhat's enabled (edit {config_path} anytime):")
+if getattr(c.acceleration, "enabled", True):  # Also support older KEYSTONE_REF releases.
+    openvino = "available" if openvino_available() else "unavailable"
+    print(
+        f"  Hardware acceleration       (provider: {c.acceleration.provider}, "
+        f"OpenVINO: {openvino}, AI Port decode: {c.acceleration.ffmpeg_hwaccel})"
+    )
+else:
+    print("  Hardware acceleration       (off; CPU inference and software decode)")
 if c.embeddings.enabled:
     print(f"  ✓ Find Anything search        ({emb_label} embeddings)")
 else:
