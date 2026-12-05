@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
+import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
@@ -36,7 +37,7 @@ from keystone.aiport_flv import (
     parse_flv_destination,
     redact_credentials,
 )
-from keystone.config import Config
+from keystone.config import Config, load_config
 from keystone.discovery import build_discovery_response, parse_discovery_query
 from keystone.lpr import PlateDetection
 from keystone.tls import (
@@ -46,11 +47,14 @@ from keystone.tls import (
 )
 
 
-def _make_jpeg(color: tuple[int, int, int] = (200, 40, 40)) -> bytes:
-    img = Image.new("RGB", (320, 180), color)
+def _encode_jpeg(img: Image.Image) -> bytes:
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
+
+
+def _make_jpeg(color: tuple[int, int, int] = (200, 40, 40)) -> bytes:
+    return _encode_jpeg(Image.new("RGB", (320, 180), color))
 
 
 def _free_port() -> int:
@@ -815,6 +819,219 @@ def test_weak_person_moving_between_samples_confirms_on_second_hit():
     assert [event["edgeType"] for event in events] == ["enter"]
 
 
+@pytest.mark.parametrize("object_type", ["vehicle", "animal"])
+def test_tentative_non_person_track_requires_consecutive_hits(object_type):
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    det = Detection(object_type, 0.65, (300, 300, 200, 300), (0.3, 0.3, 0.5, 0.6))
+    assert tracker.update([det], frame, wall_ms=1000, stream_ms=0) == []
+    assert tracker.needs_inference
+    assert tracker.update([], frame, wall_ms=1500, stream_ms=500) == []
+    assert not tracker.needs_inference
+    assert tracker.update([det], frame, wall_ms=2000, stream_ms=1000) == []
+    events = tracker.update([det], frame, wall_ms=2500, stream_ms=1500)
+    assert [event["edgeType"] for event in events] == ["enter"]
+    descriptor = events[0]["descriptors"][0]
+    assert descriptor["firstShownTimeMs"] == 2000
+
+    # Once confirmed, the same gap preserves the ID.
+    tracker.update([], frame, wall_ms=3000, stream_ms=2000)
+    events = tracker.update([det], frame, wall_ms=3500, stream_ms=2500)
+    assert [event["edgeType"] for event in events] == ["moving"]
+    assert events[0]["descriptors"][0]["trackerID"] == descriptor["trackerID"]
+
+
+@pytest.fixture
+def exposure_scene() -> np.ndarray:
+    y, x = np.indices((180, 320))
+    scene = 35 + (17 * (x // 16) + 29 * (y // 12)) % 65
+    scene[30:80, 30:95] = 112
+    return scene
+
+
+def _scene_jpeg(pixels: np.ndarray) -> bytes:
+    return _encode_jpeg(Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8)))
+
+
+def test_exposure_ramp_removes_gain_and_offset_but_preserves_an_arrival(exposure_scene):
+    gate = MotionGate()
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    static = Detection("vehicle", 0.9, (100, 180, 190, 260), (0.10, 0.18, 0.29, 0.44))
+    person = Detection("person", 0.88, (600, 300, 200, 550), (0.60, 0.30, 0.80, 0.85))
+    gate.has_motion(_scene_jpeg(exposure_scene))
+    for i, (gain, offset) in enumerate(((1.35, 3), (1.65, -5), (1.95, 5), (1.40, -5), (0.95, 8)), start=1):
+        frame = _scene_jpeg(exposure_scene * gain + offset)
+        assert gate.has_motion(frame)
+        assert not gate.scene_transition
+        assert not gate.box_has_motion(static.box_norm)
+        assert not gate.box_has_foreground(static.box_norm)
+        assert tracker.update(
+            [static], frame, wall_ms=1000 + i * 500, stream_ms=i * 500,
+            box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+        ) == []
+
+    arriving = exposure_scene * 1.20 + 10
+    arriving[54:153, 192:256] = 210
+    frame = _scene_jpeg(arriving)
+    assert gate.has_motion(frame)
+    assert gate.box_has_motion(person.box_norm)
+    assert gate.box_has_foreground(person.box_norm)
+    events = tracker.update(
+        [static, person], frame, wall_ms=4000, stream_ms=3000,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+    assert [d["objectType"] for d in events[0]["descriptors"]] == ["person"]
+
+
+def test_arrival_during_brief_blackout_still_confirms_on_recovery(exposure_scene):
+    gate = MotionGate()
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    for _ in range(6):
+        gate.has_motion(_scene_jpeg(exposure_scene))
+
+    assert gate.has_motion(_scene_jpeg(exposure_scene * 0.05))
+    assert gate.scene_transition
+
+    # Person arrives during the brief blackout and stands still in the first clear frame.
+    person_scene = exposure_scene.copy()
+    person_scene[54:153, 192:256] = 220
+    frame = _scene_jpeg(person_scene)
+    person = Detection("person", 0.90, (600, 300, 200, 550), (0.60, 0.30, 0.80, 0.85))
+    assert gate.has_motion(frame)
+    assert not gate.scene_transition
+    assert gate.box_has_motion(person.box_norm)
+    assert gate.box_has_foreground(person.box_norm)
+    events = tracker.update(
+        [person], frame, wall_ms=2000, stream_ms=1000,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+
+def test_sustained_dark_scene_exits_blackout_and_detects_small_arrival(exposure_scene):
+    gate = MotionGate()
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    for _ in range(4):
+        gate.has_motion(_scene_jpeg(exposure_scene))
+
+    dark = np.full_like(exposure_scene, 5)
+    dark_jpeg = _scene_jpeg(dark)
+    # Initial darkness is suppressed as a blackout, then settles onto the dark background.
+    for _ in range(5):
+        gate.has_motion(dark_jpeg)
+    assert not gate.scene_transition
+
+    # A small luma-55 object (~3% of frame -> mean ~6.5, std ~8.5) must still trigger detection.
+    entrant = dark.copy()
+    entrant[60:114, 180:212] = 55
+    frame = _scene_jpeg(entrant)
+    person = Detection("person", 0.90, (562, 333, 100, 300), (180 / 320, 60 / 180, 212 / 320, 114 / 180))
+    assert gate.has_motion(frame)
+    assert not gate.scene_transition
+    assert gate.box_has_motion(person.box_norm)
+    assert gate.box_has_foreground(person.box_norm)
+    events = tracker.update(
+        [person], frame, wall_ms=5000, stream_ms=4000,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+
+def test_saturating_exposure_ramp_after_additive_shift_stays_silent():
+    y, x = np.indices((180, 320))
+    scene = 28 + (17 * (x // 10) + 29 * (y // 10)) % 65
+    scene[60:105, 80:120] = 195  # bright static highlight that saturates under gain
+    gate = MotionGate()
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    highlight = Detection("vehicle", 0.90, (250, 333, 125, 250), (0.25, 60 / 180, 0.375, 105 / 180))
+
+    for _ in range(7):
+        gate.has_motion(_scene_jpeg(scene))
+
+    shifted = _scene_jpeg(scene + 20)
+    gate.has_motion(shifted)
+    assert tracker.update(
+        [highlight], shifted, wall_ms=1000, stream_ms=0,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    ) == []
+
+    ramped = _scene_jpeg(np.clip((scene + 20) * 1.5, 0, 255))
+    assert gate.has_motion(ramped)
+    assert not gate.scene_transition
+    assert not gate.box_has_foreground(highlight.box_norm)
+    assert tracker.update(
+        [highlight], ramped, wall_ms=1500, stream_ms=500,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    ) == []
+
+
+@pytest.mark.parametrize("blackout", [False, True])
+@pytest.mark.parametrize("to_night", [False, True])
+def test_ir_mode_change_blocks_instant_confirmation_and_rebases_background(exposure_scene, blackout, to_night):
+    day = np.stack((exposure_scene + 26, exposure_scene, exposure_scene - 22), axis=-1)
+    ir = exposure_scene.copy()
+    ir[:, :110] -= 26
+    ir[:, 210:] += 34
+    start, settled = (day, ir) if to_night else (ir, day)
+    gate = MotionGate()
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    static = Detection("vehicle", 0.90, (100, 180, 190, 260), (0.10, 0.18, 0.29, 0.44))
+    for _ in range(6):
+        gate.has_motion(_scene_jpeg(start))
+    transition = [_scene_jpeg(start * 0.05)] * 2 if blackout else []
+    transition.append(_scene_jpeg(settled))
+    for i, frame in enumerate(transition, start=1):
+        assert gate.has_motion(frame)
+        assert gate.scene_transition
+        assert not gate.box_has_motion(static.box_norm)
+        assert not gate.box_has_foreground(static.box_norm)
+        assert tracker.update(
+            [static], frame, wall_ms=1000 + i * 500, stream_ms=i * 500,
+            box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+        ) == []
+
+    entrant = settled.copy()
+    entrant[54:153, 192:256] = 220
+    frame = _scene_jpeg(entrant)
+    assert gate.has_motion(frame)
+    assert not gate.scene_transition
+    assert not gate.box_has_foreground(static.box_norm)
+    person = Detection("person", 0.88, (600, 300, 200, 550), (0.60, 0.30, 0.80, 0.85))
+    events = tracker.update(
+        [static, person], frame, wall_ms=3000, stream_ms=2000,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+    assert [d["objectType"] for d in events[0]["descriptors"]] == ["person"]
+
+
+@pytest.mark.parametrize("object_type", ["vehicle", "person"], ids=["headlights", "floodlight"])
+def test_broad_light_change_with_foreground_still_confirms(exposure_scene, object_type):
+    gate = MotionGate()
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    night = exposure_scene // 3
+    for _ in range(6):
+        gate.has_motion(_scene_jpeg(night))
+
+    # The light reaches over half the frame, and the object adds its own local contrast.
+    lit = night.copy()
+    lit[:, 140:] += 55
+    lit[54:153, 192:256] = 220 if object_type == "vehicle" else 30
+    frame = _scene_jpeg(lit)
+    det = Detection(object_type, 0.86, (600, 300, 200, 550), (0.60, 0.30, 0.80, 0.85))
+    assert gate.has_motion(frame)
+    assert not gate.scene_transition
+    assert gate.box_has_motion(det.box_norm)
+    assert gate.box_has_foreground(det.box_norm)
+    events = tracker.update(
+        [det], frame, wall_ms=1000, stream_ms=0,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+    assert events[0]["descriptors"][0]["objectType"] == object_type
+
+
 def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
     from PIL import ImageDraw
 
@@ -823,6 +1040,7 @@ def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
         bg: int = 35,
         streak_x: int | None = None,
         person_rect: tuple[int, int, int, int] | None = None,
+        person_color: tuple[int, int, int] = (215, 215, 215),
         lit_right: bool = False,
     ) -> bytes:
         img = Image.new("RGB", (320, 180), (bg, bg, bg))
@@ -835,10 +1053,8 @@ def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
             # Diagonal IR spiderweb strand across the scene clipping the top-right edge of the static patch
             draw.line((streak_x - 180, 0, streak_x + 15, 165), fill=(245, 245, 245), width=5)
         if person_rect is not None:
-            draw.rectangle(person_rect, fill=(215, 215, 215))
-        buf = BytesIO()
-        img.save(buf, format="JPEG", quality=85)
-        return buf.getvalue()
+            draw.rectangle(person_rect, fill=person_color)
+        return _encode_jpeg(img)
 
     static_box = (0.86, 0.74, 0.99, 0.99)
     person_box = (0.20, 0.25, 0.40, 0.85)
@@ -876,14 +1092,17 @@ def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
         close_gate.has_motion(empty)
     uniform_shift = _scene(bg=75)
     close_gate.has_motion(uniform_shift)
+    assert close_gate.box_has_foreground((0.0, 0.0, 1.0, 1.0)) is False
     assert close_gate.box_has_foreground((0.10, 0.10, 0.85, 0.90)) is False
 
     close_gate = MotionGate(threshold=1.8)
     for _ in range(6):
         close_gate.has_motion(empty)
     close_box = (0.05, 0.05, 0.90, 0.95)  # ~76% of the frame
-    close_person_frame = _scene(bg=40, person_rect=(16, 9, 288, 171))
+    close_person_frame = _scene(bg=40, person_rect=(16, 9, 288, 171), person_color=(225, 120, 40))
     assert close_gate.has_motion(close_person_frame) is True
+    assert not close_gate.scene_transition
+    assert close_gate.box_has_motion(close_box) is True
     assert close_gate.box_has_foreground(close_box) is True
     assert close_gate.box_has_foreground((0.0, 0.0, 1.0, 1.0)) is True
 
@@ -894,7 +1113,7 @@ def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
         close_person_frame,
         wall_ms=1000,
         stream_ms=0,
-        box_motion_fn=lambda _: True,
+        box_motion_fn=close_gate.box_has_motion,
         box_foreground_fn=close_gate.box_has_foreground,
     )
     assert [e["edgeType"] for e in ev] == ["enter"]
@@ -1643,6 +1862,7 @@ async def test_analyzer_keeps_elapsed_time_when_restarted_with_the_same_tracker(
         aiport, "MotionGate",
         lambda **_kwargs: SimpleNamespace(
             has_motion=lambda _: True, box_has_motion=lambda _: True, box_has_foreground=lambda _: True,
+            scene_transition=False,
         ),
     )
     send = AsyncMock(return_value=True)
@@ -1688,6 +1908,42 @@ async def test_analyzer_keeps_elapsed_time_when_restarted_with_the_same_tracker(
     assert not cam.tracker.active
 
 
+async def test_analyzer_skips_unusable_images_and_resumes_after_blackout(tmp_path, monkeypatch, exposure_scene):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.snapshot_max_width = 0
+    day = np.stack((exposure_scene + 26, exposure_scene, exposure_scene - 22), axis=-1)
+    base = _scene_jpeg(day)
+    blackout = _scene_jpeg(day * 0.05)
+    recovered = exposure_scene.copy()
+    recovered[:, :110] -= 26
+    recovered[:, 210:] += 34
+    arriving = recovered.copy()
+    arriving[54:153, 192:256] = 220
+    arrival = _scene_jpeg(arriving)
+    frames = iter([base, blackout, _scene_jpeg(recovered), arrival])
+
+    async def read(_size):
+        frame = next(frames, b"")
+        if not frame:
+            svc._cameras.clear()
+        return frame
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    person = Detection("person", 0.90, (600, 300, 200, 550), (0.60, 0.30, 0.80, 0.85))
+    detect = AsyncMock(side_effect=[[], [person]])
+    emit = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(svc, "_emit_smart_event", emit)
+
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+
+    assert [call.args[0] for call in detect.await_args_list] == [base, arrival]
+    assert [call.args[1]["edgeType"] for call in emit.await_args_list] == ["enter"]
+
+
 @pytest.mark.parametrize(("wall_step", "leave_at", "leave_wall_ms"), [
     (0, 109.0, 109_000),
     (2.0, 107.0, 105_000),
@@ -1708,6 +1964,7 @@ async def test_analyzer_closes_quiet_reentry_hold_without_inference(
         has_motion=lambda _: now == 101.0,
         box_has_motion=lambda _: True,
         box_has_foreground=lambda _: True,
+        scene_transition=False,
     ))
 
     samples = iter([100.0, 101.0, 105.0, 106.0, 107.0, 108.0, 109.0, 110.0])
@@ -1862,6 +2119,7 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         os.close(writer)
     # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
     assert [call.args[1] for call in update.call_args_list] == [big[1]]
+    assert cam.latest_frame_at > 0 and cam.snapshot_frames is None
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1916,25 +2174,59 @@ async def test_analyzer_motion_only_lpr_emits_plate_and_throttles(tmp_path, monk
         send.assert_not_awaited()
 
 
-async def test_max_snapshot_failed_capture_does_not_upload_cached_thumbnail(tmp_path, monkeypatch):
+def _max_snapshot_request(cam):
+    return {"deviceID": cam.device_id, "quality": "max", "what": "snapshot", "uri": "https://localhost/u"}
+
+
+@pytest.mark.parametrize("camera_width", [1920, 3840])
+async def test_max_snapshot_uses_live_analyzer_frame_when_it_is_source_resolution(
+    tmp_path, monkeypatch, camera_width
+):
     svc, cam = _analyzer_camera(tmp_path)
-    cam.latest_frame = _make_jpeg()
+    cam.width = camera_width  # the analyzer's snapshot output is capped at snapshot_max_width (1920)
+    cam.latest_frame = _make_jpeg("red")
+    cam.latest_frame_at = aiport.time.monotonic()
+    cam.snapshot_frames = SimpleNamespace(latest=_make_jpeg("blue"))
+    proc = SimpleNamespace(communicate=AsyncMock(return_value=(b"", b"timed out")), returncode=1)
+    launch = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    upload = AsyncMock()
+    monkeypatch.setattr(svc, "_upload_snapshot", upload)
+    assert (await svc._handle_get_request(_max_snapshot_request(cam)))["statusCode"] == 200
+    # A wider camera tries a source-resolution capture first, then falls back to the larger live frame.
+    assert launch.await_count == (camera_width > 1920)
+    assert upload.await_args.args[1] == cam.snapshot_frames.latest
+
+
+@pytest.mark.parametrize("analyzer_live", [False, True])
+async def test_max_snapshot_failed_capture_logs_cause_and_uploads_only_a_live_frame(
+    tmp_path, monkeypatch, caplog, analyzer_live
+):
+    import logging
+
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.stream_url = "rtsp://admin:hunter2@192.0.2.7:554/stream1"
+    cam.latest_frame = _make_jpeg()  # no snapshot_max_width twin, so max needs its own capture
+    cam.latest_frame_at = aiport.time.monotonic() - (1 if analyzer_live else 60)
+    stderr = f"[rtsp @ 0x1] method DESCRIBE failed: 453 Not Enough Bandwidth\n{cam.stream_url}: Server returned 4XX\n"
     proc = SimpleNamespace(
-        communicate=AsyncMock(return_value=(b"partial JPEG", None)), returncode=1
+        communicate=AsyncMock(return_value=(b"partial JPEG", stderr.encode())), returncode=1
     )
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
     upload = AsyncMock()
     monkeypatch.setattr(svc, "_upload_snapshot", upload)
-    reply = await svc._handle_get_request(
-        {
-            "deviceID": cam.device_id,
-            "quality": "max",
-            "what": "snapshot",
-            "uri": "https://localhost/u",
-        }
-    )
-    assert reply["statusCode"] == 404
-    upload.assert_not_awaited()
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        reply = await svc._handle_get_request(_max_snapshot_request(cam))
+    assert "ffmpeg exit 1" in caplog.text and "453 Not Enough Bandwidth" in caplog.text
+    assert "hunter2" not in caplog.text and "stream1" not in caplog.text
+    if analyzer_live:
+        assert reply["statusCode"] == 200
+        assert upload.await_args.args[1] == cam.latest_frame
+    else:
+        # A stalled analyzer's last frame is an old scene, not a snapshot.
+        assert reply["statusCode"] == 404
+        upload.assert_not_awaited()
+        assert "GetRequest miss (what=snapshot quality=max" in caplog.text
 
 
 async def test_get_request_smart_detect_zone_snapshot_fallback_and_uri_matching(
@@ -2344,6 +2636,50 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     )
     assert reply == {"status": "error", "description": "missing streamUrl"}
     assert "AABBCCDDEE11" not in svc._cameras
+
+
+@pytest.mark.parametrize(
+    ("ip", "expected"),
+    [
+        ("192.0.2.1", "rtsps://192.0.2.1:7441/streamtoken"),
+        ("2001:db8::1", "rtsps://[2001:db8::1]:7441/streamtoken"),
+    ],
+)
+async def test_ui_stream_control_restream_tls_pulls_protect_rtsps(
+    tmp_path: Path, monkeypatch, ip: str, expected: str
+):
+    """aiport.restream_tls pulls the same stream token from Protect's RTSPS restream on 7441."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.aiport.restream_tls = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+
+    pair = {"streaming": True, "ip": ip, "port": "7447", "uri": "streamtoken", "deviceID": "aabbccddeeff"}
+    reply = await svc._dispatch_rpc("UiStreamControl", pair)
+    assert reply == {"status": "started", "usedPoints": 3}
+    assert svc._cameras["AABBCCDDEEFF"].stream_url == expected
+
+    # Protect's own restream details are still reported back unchanged.
+    (entry,) = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert (entry["type"], entry["port"], entry["uri"]) == ("ui", "7447", "streamtoken")
+
+    # ONVIF cameras keep the URL Protect sent.
+    await svc._dispatch_rpc(
+        "OnvifStreamControl",
+        {"deviceID": "112233445566", "streaming": True, "streamUrl": "rtsp://192.0.2.2/live"},
+    )
+    assert svc._cameras["112233445566"].stream_url == "rtsp://192.0.2.2/live"
+
+
+def test_aiport_restream_tls_defaults_off_and_env_override(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path / "state"))
+    assert load_config().aiport.restream_tls is False
+    monkeypatch.setenv("KEYSTONE_AIPORT_RESTREAM_TLS", "true")
+    assert load_config().aiport.restream_tls is True
 
 
 async def test_aiport_accepts_launchd_socket(tmp_path, monkeypatch):

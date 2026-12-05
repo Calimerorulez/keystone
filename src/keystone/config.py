@@ -110,6 +110,8 @@ class VisionConfig:
     extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
     language: str = ""
+    multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
+    structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
 
     @property
     def captions_enabled(self) -> bool:
@@ -349,6 +351,9 @@ class AiPortConfig:
     advertise_ip: str = ""  # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
     mgmt_port: int = 443
     mgmt_use_tls: bool = True
+    # Pull paired UniFi cameras (UiStreamControl) from Protect's RTSPS restream on TCP 7441
+    # instead of plain RTSP on 7447. Protect serves the same stream token on both.
+    restream_tls: bool = False
     username: str = "ubnt"
     password: str = "ubnt"
     detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
@@ -834,14 +839,27 @@ class Config:
         return base_url, model
 
     def validate_vision(self) -> None:
-        """Normalize and validate vision.* layout, token budget and cross-camera settings."""
-        from .vlm import normalize_frame_layout
+        """Normalize and validate vision.* request, token budget and cross-camera settings."""
+        from .vlm import (
+            VISION_MULTIMODAL_CONTENT_ORDERS,
+            VISION_STRUCTURED_OUTPUTS,
+            normalize_frame_layout,
+            normalize_vision_option,
+        )
 
         if isinstance(self.vision.process_past_deadline, str):
             self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+        self.vision.multimodal_content_order = normalize_vision_option(
+            "multimodal_content_order",
+            self.vision.multimodal_content_order,
+            VISION_MULTIMODAL_CONTENT_ORDERS,
+        )
+        self.vision.structured_output = normalize_vision_option(
+            "structured_output", self.vision.structured_output, VISION_STRUCTURED_OUTPUTS
+        )
         # YAML reads unquoted no/yes/on/off as booleans (e.g. Norwegian "no").
         if self.vision.language is not None and not isinstance(self.vision.language, str):
             raise ValueError('vision.language must be text; quote YAML values such as "no"')
@@ -994,6 +1012,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_BIND_HOST", cfg.aiport, "bind_host", str),
         ("AIPORT_ADVERTISE_IP", cfg.aiport, "advertise_ip", str),
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
+        ("AIPORT_RESTREAM_TLS", cfg.aiport, "restream_tls", _as_bool),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
@@ -1046,6 +1065,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
+        ("VISION_MULTIMODAL_CONTENT_ORDER", cfg.vision, "multimodal_content_order", str),
+        ("VISION_STRUCTURED_OUTPUT", cfg.vision, "structured_output", str),
         ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
         ("VISION_CROSS_CAMERA_MIN_SIMILARITY", cfg.vision, "cross_camera_min_similarity", float),
         (

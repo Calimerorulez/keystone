@@ -519,7 +519,7 @@ If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls bac
 
 ### NVIDIA CUDA with Docker Compose
 
-The CUDA build can run the CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
+The CUDA build can run the AI Port YOLOX detector, CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
 
 From a Keystone repository checkout, prepare your configuration and start the stack:
 
@@ -607,7 +607,11 @@ vision:
     enable_thinking: false
 ```
 
-Keystone sends JPEG images inline and requests a JSON object. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
+Keystone sends JPEG images inline and requests a JSON object by default. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
+
+For `openai` and `openai-compatible`, set `vision.multimodal_content_order: image-first` if your model captions more accurately when images precede the text. The default is `text-first`. Frames stay in chronological order.
+
+Set `vision.structured_output: json_schema` if your server supports JSON schemas. Keystone sends the event schema for captions and a smaller schema for one-line summaries. Use `none` if your server needs requests without `response_format`. The default is `json_object`. An explicit `vision.extra_body.response_format` takes precedence, and `null` omits the field. The corresponding environment variables are `KEYSTONE_VISION_MULTIMODAL_CONTENT_ORDER` and `KEYSTONE_VISION_STRUCTURED_OUTPUT`.
 
 If the endpoint requires a key, set `KEYSTONE_VISION_API_KEY` in the service environment, or use `vision.api_key: "${MY_VISION_KEY}"` to reference another variable. For Docker, pass that variable into the Keystone container through Compose `environment` or `env_file`. The vision client resolves the reference at startup and reports a missing or empty variable by name. Local endpoints that accept unauthenticated requests can leave the key blank. After an HTTP 401 or 403, the dashboard shows the backend error and `/api/status` reports `vision.ready: false` with `vision.lastError`. A successful backend request clears the error. Readiness reflects observed requests without a startup probe.
 
@@ -661,6 +665,7 @@ See [Dutch Find Anything search](docs/dutch-search.md) for language setup and ex
 | Keystone → Protect | `TCP 7444` | Media export downloads & RAM callbacks |
 | Keystone → Protect | `TCP 7550` / `7551` | AI Port `extendedFlv` video ingest (`ms`, when AI Port enabled) |
 | Keystone → Protect | `TCP 7447` | RTSP restream of UniFi cameras paired with the AI Port |
+| Keystone → Protect | `TCP 7441` | RTSPS restream of those cameras instead of 7447, when `aiport.restream_tls: true` (`KEYSTONE_AIPORT_RESTREAM_TLS`) |
 | Protect → Keystone | `TCP 8080` | AI Key adoption management HTTPS (`/api/info`, `/api/adopt`, `/api/readopt`) |
 | Protect → Keystone | `TCP 443` | AI Port adoption management HTTPS (`/api/1.2/login`, `/api/1.2/manage`, when AI Port enabled) |
 | Protect → Keystone | `TCP 5432` | PostgreSQL + `pgvector` over TLS for Protect 7.3+ Find Anything (`isSearchHost`) |

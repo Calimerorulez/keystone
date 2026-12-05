@@ -4,7 +4,7 @@
 
 - Home Assistant OS on 64-bit x86 (`amd64`) or ARM (`aarch64`), and UniFi Protect 7.3 or later.
 - Put the Home Assistant OS host and Protect console on the same LAN for automatic discovery. Use a stable IPv4 address for both, such as a DHCP reservation. A VM needs a bridged LAN adapter for discovery.
-- For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. On a smaller host, disable features you do not use. Keystone uses `int8` search models to reduce memory use. The included models run on the CPU unless Keystone finds a [supported Intel GPU](#hardware-acceleration).
+- For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. The default `balanced` memory profile uses `int8` search models to reduce memory use. On a smaller host, choose `lite` and turn off any [features you do not use](#feature-switches). The included models run on the CPU unless Keystone finds a [supported Intel GPU](#hardware-acceleration).
 - The host needs internet access to download the container image and fetch models as features initialize or are used. Speech-to-Text, face recognition, Enhance Face, plate recognition and AI Port detections add model downloads on top of the search models. Keystone includes PostgreSQL with pgvector.
 
 ## Install and adopt
@@ -23,6 +23,7 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 | Option | What to enter |
 | --- | --- |
 | `controller_ip` | Required. Enter Protect's IPv4 address, for example `192.0.2.10`. |
+| `memory_profile` | `balanced` (default) uses `int8` search models. `full` uses full-precision search models, which need about 1.5 GB more RAM; consider it on x86 hosts with spare memory. `lite` uses a smaller AI Port detector and lower analysis resolution to reduce memory and CPU use, with a possible drop in detection accuracy. It also unloads the search text model after five idle minutes. |
 | `vision_provider` | Defaults to `ollama`. Other choices are `openai-compatible`, `openai`, `anthropic`, and `disabled`. |
 | `vision_base_url` | Required for Ollama or a compatible server when using descriptions. For Ollama, use its server URL, for example `http://192.0.2.20:11434`. For an OpenAI-compatible server, use its API base, for example `http://192.0.2.20:1234/v1`. Hosted OpenAI and Anthropic use their public endpoints when this is blank. |
 | `vision_model` | A vision-capable model served by the endpoint. Ollama defaults to `qwen3.5:9b`. Enter the exact model ID for other providers when enabling descriptions. |
@@ -73,7 +74,7 @@ Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another ser
 
 ## Update, back up and verify persistence
 
-Use Home Assistant's app update controls for Keystone. Home Assistant preserves the app's `/data` directory, which includes its configuration, adoption credentials and TLS certificates, bundled search database and downloaded models. Include Keystone in a Home Assistant backup before updating or uninstalling. Home Assistant briefly stops the app while backing it up so the database can be copied consistently.
+Use Home Assistant's app update controls for Keystone. Each app version runs the Keystone release with the same number, so Home Assistant offers an update for every Keystone release. Home Assistant preserves the app's `/data` directory, which includes its configuration, adoption credentials and TLS certificates, bundled search database and downloaded models. Include Keystone in a Home Assistant backup before updating or uninstalling. Home Assistant briefly stops the app while backing it up so the database can be copied consistently.
 
 To check persistence, record an event found by a known query. Restart the app, then repeat the query and confirm the same AI Key is still adopted and the event still appears. Repeat after a Home Assistant app update when a newer version is available.
 
