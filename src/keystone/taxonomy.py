@@ -267,6 +267,29 @@ VEHICLE_TYPE_WORDS: frozenset[str] = frozenset(
     }
 )
 
+VEHICLE_MAKES = frozenset(
+    {
+        "tesla",
+        "toyota",
+        "honda",
+        "ford",
+        "bmw",
+        "mercedes",
+        "audi",
+        "rivian",
+        "subaru",
+        "chevrolet",
+        "jeep",
+        "porsche",
+        "nissan",
+        "hyundai",
+        "kia",
+        "volkswagen",
+        "lexus",
+        "mazda",
+    }
+)
+
 OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
     "person": frozenset(
         {
@@ -299,28 +322,7 @@ OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
             "contractor",
         }
     ),
-    "vehicle": VEHICLE_TYPE_WORDS | frozenset(
-        {
-            "tesla",
-            "toyota",
-            "honda",
-            "ford",
-            "bmw",
-            "mercedes",
-            "audi",
-            "rivian",
-            "subaru",
-            "chevrolet",
-            "jeep",
-            "porsche",
-            "nissan",
-            "hyundai",
-            "kia",
-            "volkswagen",
-            "lexus",
-            "mazda",
-        }
-    ),
+    "vehicle": VEHICLE_TYPE_WORDS | VEHICLE_MAKES,
     "animal": frozenset(
         {
             *WILDLIFE_SPECIES,
