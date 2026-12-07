@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -446,7 +447,7 @@ def test_yaml_and_env_search_config(tmp_path, monkeypatch):
     ("setting", "error"),
     [
         ("search: nl", "mapping"),
-        ("search: {language: de}", "search.language"),
+        ("search: {language: xx}", "search.language"),
         ("search: {auto_default_language: auto}", "search.auto_default_language"),
         ("search: {translation: true}", "mapping"),
         ("search: {translation: {enabled: 'false'}}", "search.translation.enabled"),
@@ -605,10 +606,10 @@ def test_review_empty_explicit_window_is_reported(query, now):
         parse_time_window(query, ms(now), TZ.key, language=DUTCH)
 
 
-def test_review_english_clock_radius_is_elapsed_at_dst():
+def test_review_default_english_keeps_upstream_spring_gap_behavior():
     result = parse_time_window("dog at 03:00", ms("2026-03-29 12:00"), TZ.key)
     assert (result["startTime"], result["endTime"]) == (
-        ms("2026-03-29 01:55+01:00"),
+        ms("2026-03-29 02:55+01:00"),
         ms("2026-03-29 03:05+02:00"),
     )
 
@@ -678,3 +679,178 @@ async def test_review_homographs_and_apostrophe_plurals(monkeypatch, query, visu
 @pytest.mark.parametrize("word", ["bicycle", "bicycles", "motorcycle", "cars", "van"])
 def test_review_english_nouns_do_not_prove_dutch(word):
     assert select_language(f"rode {word}", "auto", "en", (), visual_only=True) is None
+
+
+@pytest.mark.parametrize(
+    ("query", "now", "start", "end"),
+    [
+        ("rode auto gisteravond om acht uur", "2026-12-03 22:00", "2026-12-02 19:55", "2026-12-02 20:05"),
+        ("rode auto gistermiddag om drie uur", "2026-12-03 22:00", "2026-12-02 14:55", "2026-12-02 15:05"),
+        ("rode auto vanavond tussen 7 en 9 uur", "2026-12-03 22:00", "2026-12-03 19:00", "2026-12-03 21:00"),
+        ("rode auto gisteren tussen 7 en 9 uur in de avond", "2026-12-03 22:00", "2026-12-02 19:00", "2026-12-02 21:00"),
+        ("rode auto gisterochtend om acht uur", "2026-12-03 22:00", "2026-12-02 07:55", "2026-12-02 08:05"),
+        ("rode auto gistermiddag om twaalf uur", "2026-12-03 22:00", "2026-12-02 11:55", "2026-12-02 12:05"),
+        ("rode auto gistermiddag om het middaguur", "2026-12-03 22:00", "2026-12-02 11:55", "2026-12-02 12:05"),
+        ("rode auto vannacht om twaalf uur", "2026-12-03 04:00", "2026-12-02 23:55", "2026-12-03 00:05"),
+        ("rode auto vannacht om middernacht", "2026-12-03 04:00", "2026-12-02 23:55", "2026-12-03 00:05"),
+        ("rode auto vannacht om drie uur", "2026-03-29 05:00", "2026-03-29 01:55+01:00", "2026-03-29 03:05+02:00"),
+        ("rode auto vannacht tussen 11 en 2 uur", "2026-10-25 05:00", "2026-10-24 23:00+02:00", "2026-10-25 02:00+01:00"),
+        ("red car yesterday evening om 20:30", "2026-12-03 00:05", "2026-12-02 20:25", "2026-12-02 20:35"),
+    ],
+)
+def test_review_dutch_daypart_clocks(query, now, start, end):
+    result = parse_time_window(query, ms(now), TZ.key, language=DUTCH)
+    assert result["visualQuery"] == ("red car" if query.startswith("red") else "rode auto")
+    assert (result["startTime"], result["endTime"]) == (ms(start), ms(end))
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "rode auto gisteravond om 08:00",
+        "rode auto gisterochtend om 20:00",
+        "rode auto vanavond tussen 07:00 en 21:00",
+        "rode auto vannacht om 14:30",
+        "red car gisteravond at 08:00",
+        "rode auto gisteravond tussen 9 en 7 uur",
+    ],
+)
+def test_review_rejects_explicit_clock_conflicting_with_daypart(query):
+    with pytest.raises(ValueError, match="daypart|overnight"):
+        parse_time_window(query, ms("2026-12-03 22:00"), TZ.key, language=DUTCH)
+
+
+@pytest.mark.parametrize(
+    ("query", "visual", "start", "end"),
+    [
+        ("auto voor 2 maart", "auto", "1970-01-01 00:00+00:00", "2026-03-02 00:00"),
+        ("auto na 2 oktober", "auto", "2026-10-03 00:00", "2026-12-03 17:00"),
+        ("auto tot 15 mei", "auto", "1970-01-01 00:00+00:00", "2026-05-15 00:00"),
+        ("auto vanaf 3 augustus", "auto", "2026-08-03 00:00", "2026-12-03 17:00"),
+        ("auto van 2 tot 5 oktober", "auto", "2026-10-02 00:00", "2026-10-06 00:00"),
+        ("auto voor 3 dagen geleden", "auto", "1970-01-01 00:00+00:00", "2026-11-30 00:00"),
+        ("persoon na 10 minuten geleden", "persoon", "2026-12-03 16:50", "2026-12-03 17:00"),
+        ("auto na 2 uur geleden", "auto", "2026-12-03 15:00", "2026-12-03 17:00"),
+        ("auto om 8 uur", "auto", "2026-12-03 07:55", "2026-12-03 08:05"),
+        ("auto tussen 7 en 9.30", "auto", "2026-12-03 07:00", "2026-12-03 09:30"),
+    ],
+)
+def test_review_clock_aliases_leave_dates_and_durations_intact(query, visual, start, end):
+    result = parse_time_window(query, NOW, TZ.key, language=DUTCH)
+    assert result["visualQuery"] == visual
+    assert (result["startTime"], result["endTime"]) == (ms(start), ms(end))
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "end", "tag"),
+    [
+        ("dog before midnight", 1793516400000, 1793516400000, "before"),
+        ("dog until midnight", 1793516400000, 1793516400000, "until"),
+        ("dog between 12 am and 1:30 am", 1793516400000, 1793521800000, "range"),
+        ("dog 12 hours ago", 1793521800000, 1793529000000, "12_hours_ago"),
+        ("dog since 01:30", 1793521800000, 1793570400000, "since"),
+    ],
+)
+async def test_review_default_english_parser_and_wire_match_upstream(monkeypatch, query, start, end, tag):
+    # Golden boundaries from unmodified upstream 76bb27b (first occurrence of the folded hour).
+    timezone = "America/Los_Angeles"
+    now = ms("2026-11-01 14:00-08:00")
+    monkeypatch.setattr("keystone.search.time.time", lambda: now / 1000)
+    svc, embed = service(Config())
+    svc.store.timezone = timezone
+    filters = {"startTime": start, "endTime": end, "timeTag": tag}
+    assert parse_time_window(query, now, timezone) == {"visualQuery": "dog", **filters}
+
+    request_id, request = make_request("NL_PARSE", {"querySentence": query})
+    response = decode_message(await svc.handle_frame(request))
+    assert response.header["id"] == request_id
+    assert response.header["errorCode"] == 0
+    assert response.body == {
+        "dim": 768, "exact_match": False,
+        "keyTags": [{"matchedWord": "dog", "tags": ["dog", "animal"]}],
+        "model": "clip-ViT-L-14", "objectTypes": ["animal"], "txtEmbed": [0.25] * 768,
+        **filters,
+    }
+    embed.embed_text.assert_awaited_once_with("dog")
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["person holding a for rent sign", "rent a car", "person 2 december", "delivery 15 april"],
+)
+def test_review_auto_preserves_english_homographs_and_shared_months(query):
+    assert select_language(query, "auto", "en", ()) is None
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("persoon met een for rent sign", "person with a for rent sign"),
+        ("rent a car", "rent a car"),
+        ("een persoon rent", "a person running"),
+        ("persoon bij Witte van Dijk", "person near Witte van Dijk"),
+        ("persoon bij Bruin van der Berg", "person near Bruin van der Berg"),
+        ("persoon naast een witte van", "person next to a white van"),
+        ("persoon naast een Witte Tesla", "person next to a white Tesla"),
+    ],
+)
+def test_review_dutch_dictionary_homographs_and_surnames(query, expected):
+    assert translate_dictionary(query, DUTCH, ()) == expected
+
+
+@pytest.mark.parametrize("query", ["person op 2 december", "delivery 15 mei", "person gisteren"])
+def test_review_auto_recognizes_dutch_dates_with_english_visual_terms(query):
+    assert select_language(query, "auto", "en", ()) is DUTCH
+    assert select_language(query, "auto", "en", (), visual_only=True) is None
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "end"),
+    [
+        ("red car gisteravond om acht uur", "2026-12-02 19:55", "2026-12-02 20:05"),
+        ("rode auto gisteren tussen 7 en 9 uur in de avond", "2026-12-02 19:00", "2026-12-02 21:00"),
+        ("rode auto van 2 tot 5 oktober", "2026-10-02 00:00", "2026-10-06 00:00"),
+        ("rode auto na 2 uur geleden", "2026-12-03 15:00", "2026-12-03 17:00"),
+        ("rode auto voor 2 maart", "1970-01-01 00:00+00:00", "2026-03-02 00:00"),
+    ],
+)
+async def test_review_dutch_review_examples_keep_protect_wire_shape(monkeypatch, query, start, end):
+    monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
+    config = Config()
+    config.search.language = "auto"
+    config.search.translation.enabled = True
+    svc, embed = service(config)
+
+    request_id, request = make_request("NL_PARSE", {"querySentence": query})
+    response = decode_message(await svc.handle_frame(request))
+    assert response.header["id"] == request_id
+    assert response.header["errorCode"] == 0
+    assert response.body["objectTypes"] == ["vehicle"]
+    assert (response.body["startTime"], response.body["endTime"]) == (ms(start), ms(end))
+    embed.embed_text.assert_awaited_once_with("red car")
+
+
+async def test_review_dutch_conflicting_daypart_returns_correlated_protect_error(monkeypatch):
+    monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
+    config = Config()
+    config.search.language = "auto"
+    svc, embed = service(config)
+    request_id, frame = make_request("NL_PARSE", {"querySentence": "rode auto gisteravond om 08:00"})
+    response = decode_message(await svc.handle_frame(frame))
+    assert response.header["id"] == request_id
+    assert response.header["errorCode"] == 5
+    assert "daypart" in response.header["error"]
+    embed.embed_text.assert_not_awaited()
+
+
+def test_review_unmarked_profile_aliases_keep_existing_clock_and_date_behavior():
+    legacy = replace(DUTCH, temporal_aliases=lambda _: iter(()))
+    day = parse_time_window("dog before 2 march", NOW, TZ.key, language=legacy)
+    assert (day["startTime"], day["endTime"]) == (
+        ms("2026-03-02 00:00"), ms("2026-03-03 00:00")
+    )
+    clock = parse_time_window("dog today morning at 20:00", NOW, TZ.key, language=legacy)
+    assert clock["visualQuery"] == "dog morning"
+    assert (clock["startTime"], clock["endTime"]) == (
+        ms("2026-12-03 19:55"), ms("2026-12-03 20:05")
+    )

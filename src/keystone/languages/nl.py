@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterable, Iterator
 from datetime import date
 
-from ..taxonomy import OBJECT_FILTER_WORDS, VEHICLE_MAKES
+from ..taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES
 
 NAME = "Dutch"
 
@@ -158,7 +158,7 @@ _VISUAL_PATTERN = re.compile(
     + rf")(?!{_VISUAL_TOKEN_CHARS})",
     re.IGNORECASE,
 )
-_SHARED_WORDS = frozenset({"auto", "en", "kind", "man", "met", "rode", "truck", "wit"})
+_SHARED_WORDS = frozenset({"auto", "en", "kind", "man", "met", "rent", "rode", "truck", "wit"})
 _COMMAND = re.compile(
     r"^(?:toon(?: mij)?|laat(?: me| mij)? zien|zoek(?: naar)?|vind)"
     r"(?: (?:alle|de|een))?(?: (?:gebeurtenissen|beelden) (?:van|met))?(?:\s+|$)",
@@ -281,10 +281,29 @@ def _alternatives(terms: Iterable[str]) -> str:
 
 _QTY = rf"(?:half|[0-9]{{1,6}}|{_alternatives(_NUMBERS)})"
 _UNIT = _alternatives(_UNITS)
-_CLOCK = rf"(?:[01]?[0-9]|2[0-3])(?:[:.][0-5][0-9])?|{_alternatives(_NUMBERS)}"
-_CLOCK_RANGE = rf"(?:tussen|van) (?P<start>{_CLOCK})(?P<start_unit> uur)? (?:en|tot) (?P<end>{_CLOCK})(?P<unit> uur)?"
-_CLOCK_BOUND = rf"(?P<bound>{_alternatives(_BOUNDS)}) (?P<clock>{_CLOCK})(?P<clock_unit> uur)?"
-_DURATION = rf"(?:in de )?afgelopen (?:(?P<rolling>{_QTY}) )?(?P<rolling_unit>{_UNIT})|(?P<ago>{_QTY}) (?P<ago_unit>{_UNIT}) geleden"
+_HOUR = r"(?:[01]?[0-9]|2[0-3])"
+_CLOCK_NAMES = {"middaguur": "12:00", "middernacht": "00:00"}
+_EXPLICIT_CLOCK = rf"(?:{_HOUR}[:.][0-5][0-9]|(?:het )?{_alternatives(_CLOCK_NAMES)})"
+_CLOCK = rf"(?:{_EXPLICIT_CLOCK}|{_HOUR}|{_alternatives(_NUMBERS)})"
+_MARKED_CLOCK = rf"(?:{_EXPLICIT_CLOCK}(?: uur)?|{_CLOCK} uur)"
+_CLOCK_CONNECTOR = r"(?:en|tot)"
+# Do not match a shorter clock by backtracking past its hour marker.
+_CLOCK_END = r"(?! (?:uur|geleden)\b)"
+_CLOCK_RANGE = (
+    rf"(?:tussen|van) (?=(?:{_MARKED_CLOCK} {_CLOCK_CONNECTOR}|"
+    rf"{_CLOCK} {_CLOCK_CONNECTOR} {_MARKED_CLOCK}(?!\S)))"
+    rf"(?P<start>{_CLOCK})(?: uur)? {_CLOCK_CONNECTOR} (?P<end>{_CLOCK})(?: uur)?{_CLOCK_END}"
+)
+_CLOCK_BOUND = (
+    rf"(?P<bound>{_alternatives(_BOUNDS)}) (?={_MARKED_CLOCK}(?!\S))"
+    rf"(?P<clock>{_CLOCK})(?: uur)?{_CLOCK_END}"
+)
+_CUTOFFS = {term: _BOUNDS[term] for term in ("vanaf", "na", "voor", "tot")}
+_CUTOFF = _alternatives(_CUTOFFS)
+_DURATION = (
+    rf"(?:in de )?afgelopen (?:(?P<rolling>{_QTY}) )?(?P<rolling_unit>{_UNIT})"
+    rf"|(?:(?P<ago_bound>{_CUTOFF}) )?(?P<ago>{_QTY}) (?P<ago_unit>{_UNIT}) geleden"
+)
 _DMY = (
     r"(?:op )?(?P<day>[0-9]{1,2})(?P<sep>[-/])(?P<month>[0-9]{1,2})"
     r"(?:(?P=sep)(?P<year>[0-9]{4}|[0-9]{2}))?"
@@ -297,10 +316,17 @@ _WEEKDAY_RANGE = (
 )
 _DAY = rf"(?:(?P<modifier>op|afgelopen|vorige|deze) )?(?P<weekday>{_WEEKDAY})"
 _MONTH_DAY = (
-    rf"(?:op )?(?P<month_day>[0-9]{{1,2}}) (?P<month_name>{_MONTH})(?P<date_year> [0-9]{{4}})?"
+    rf"(?:(?P<date_bound>op|{_CUTOFF}) |(?:van|tussen) (?P<first_date>[0-9]{{1,2}}) "
+    rf"(?:tot en met|tot|en) )?"
+    rf"(?P<month_day>[0-9]{{1,2}}) (?P<month_name>{_MONTH})(?P<date_year> [0-9]{{4}})?"
 )
+_SHARED_MONTHS = frozenset(month for month, english in _MONTHS.items() if month == english)
 _MONTH_SPAN = rf"(?P<prep>in|tijdens) (?P<span_month>{_MONTH})(?P<span_year> [0-9]{{4}})?"
 _NAMED_SPAN = rf"(?:op |in de )?(?P<span>{_alternatives(_SPANS)})(?P<part> ochtend| middag| avond)?"
+_ENGLISH_DAYPART = (
+    r"(?P<english_span>(?:this|yesterday|in the) "
+    r"(?P<english_part>morning|afternoon|evening)|tonight)"
+)
 _TEMPORAL_PATTERN = re.compile(
     r"(?<!\S)(?:"
     + "|".join(
@@ -312,6 +338,7 @@ _TEMPORAL_PATTERN = re.compile(
             _MONTH_SPAN,
             _DMY,
             _NAMED_SPAN,
+            _ENGLISH_DAYPART,
             _DURATION,
             _DAY,
         )
@@ -320,10 +347,54 @@ _TEMPORAL_PATTERN = re.compile(
 )
 
 
-def _clock(value: str) -> str:
-    if ":" in value or "." in value:
-        return value.replace(".", ":")
-    return f"{_NUMBERS.get(value, value)}:00"
+_DAYPART_HOURS = {
+    "morning": range(5, 12),
+    "afternoon": range(12, 18),
+    "evening": range(18, 24),
+    "night": (*range(18, 24), *range(6)),
+}
+
+
+def _qualified_daypart(alias: str) -> str:
+    prefix, space, part = alias.rpartition(" ")
+    if part in {"morning", "afternoon", "evening", "tonight"}:
+        return f"{prefix}{space}@{part}"
+    return alias
+
+
+def _clock(value: str, daypart: str | None, *, range_end: bool = False) -> str:
+    clock_name = value.removeprefix("het ")
+    normalized = _CLOCK_NAMES.get(clock_name, value.replace(".", ":"))
+    hour_text, separator, minute_text = normalized.partition(":")
+    hour = int(_NUMBERS.get(hour_text, hour_text))
+    minute = int(minute_text) if separator else 0
+    if daypart is not None:
+        hours = _DAYPART_HOURS[daypart]
+        at_boundary = (hours[-1] + 1) % 24
+        allowed = (*hours, at_boundary) if range_end and minute == 0 else hours
+        # A leading zero or an hour with minutes is an explicit 24-hour time.
+        if not separator and not hour_text.startswith("0") and 1 <= hour <= 12:
+            hour = next((h for h in hours if h % 12 == hour % 12), hour)
+        if hour not in allowed:
+            raise ValueError(f"Explicit clock time conflicts with the {daypart} daypart")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _clock_daypart(matches: list[re.Match[str]]) -> str | None:
+    parts = set()
+    for match in matches:
+        span = _SPANS.get(match["span"], "")
+        if match["english_span"]:
+            parts.add(match["english_part"] or "evening")
+        elif span in {"last night", "recent_overnight"}:
+            parts.add("night")
+        elif span:
+            part = _SPANS[match["part"].strip()] if match["part"] else span.split()[-1]
+            if part in _DAYPART_HOURS:
+                parts.add(part)
+    if len(parts) > 1:
+        raise ValueError("The search contains conflicting daypart qualifiers")
+    return next(iter(parts), None)
 
 
 def _quantity(value: str | None) -> str:
@@ -336,27 +407,27 @@ def _quantity(value: str | None) -> str:
 
 def temporal_aliases(query: str) -> Iterator[tuple[int, int, str]]:
     """Yield source spans and canonical temporal syntax over normalized whitespace tokens."""
-    for match in _TEMPORAL_PATTERN.finditer(query):
+    matches = list(_TEMPORAL_PATTERN.finditer(query))
+    daypart = _clock_daypart(matches) if any(m["start"] or m["bound"] for m in matches) else None
+    for match in matches:
         fields = match.groupdict()
         if fields["start"]:
-            start, end = fields["start"], fields["end"]
-            if not (
-                fields["unit"]
-                or fields["start_unit"]
-                or any(re.search(r"[:.]", c) for c in (start, end))
-            ):
-                continue
-            alias = f"between {_clock(start)} and {_clock(end)}"
+            start = _clock(fields["start"], daypart)
+            end = _clock(fields["end"], daypart, range_end=True)
+            alias = f"between {start} and {end}"
         elif fields["bound"]:
-            clock = fields["clock"]
-            if not fields["clock_unit"] and ":" not in clock and "." not in clock:
-                continue
-            alias = f"{_BOUNDS[fields['bound']]} {_clock(clock)}"
+            alias = f"{_BOUNDS[fields['bound']]} {_clock(fields['clock'], daypart)}"
         elif fields["first"]:
             alias = f"from {_WEEKDAYS[fields['first']]} to {_WEEKDAYS[fields['last']]}"
         elif fields["month_name"]:
             year = fields["date_year"] or ""
-            alias = f"on {fields['month_day']} {_MONTHS[fields['month_name']]}{year}"
+            month_year = _MONTHS[fields["month_name"]] + year
+            day = f"{fields['month_day']} {month_year}"
+            if fields["first_date"]:
+                alias = f"from {fields['first_date']} {month_year} to {day}"
+            else:
+                cutoff = _CUTOFFS.get(fields["date_bound"])
+                alias = f"@{cutoff} {day}" if cutoff else f"on {day}"
         elif fields["span_month"]:
             year = fields["span_year"] or ""
             alias = f"in {_MONTHS[fields['span_month']]}{year}"
@@ -384,10 +455,15 @@ def temporal_aliases(query: str) -> Iterator[tuple[int, int, str]]:
             alias = _SPANS[fields["span"]]
             if fields["part"]:
                 alias += " " + _SPANS[fields["part"].strip()]
+            alias = _qualified_daypart(alias)
+        elif fields["english_span"]:
+            alias = _qualified_daypart(fields["english_span"])
         elif fields["rolling_unit"]:
             alias = f"last {_quantity(fields['rolling'])}{_UNITS[fields['rolling_unit']]}"
         elif fields["ago"]:
-            alias = f"{_quantity(fields['ago'])}{_UNITS[fields['ago_unit']]} ago"
+            bound = fields["ago_bound"]
+            prefix = f"@{_CUTOFFS[bound]} " if bound else ""
+            alias = f"{prefix}{_quantity(fields['ago'])}{_UNITS[fields['ago_unit']]} ago"
         else:
             modifier = {
                 None: "",
@@ -417,9 +493,11 @@ _ENGLISH_SUBJECT = re.compile(
     re.IGNORECASE,
 )
 _AFTER_ENGLISH_DETERMINER = re.compile(rf"\b{_ENGLISH_DETERMINER}\s+$", re.IGNORECASE)
-_VEHICLE_WORDS = OBJECT_FILTER_WORDS["vehicle"]
+_ENGLISH_RENT_PREFIX = re.compile(r"\b(?:for|to)\s+$", re.IGNORECASE)
+_ENGLISH_RENT_SUFFIX = re.compile(rf"\s+(?:{_ENGLISH_DETERMINER}|out)\b", re.IGNORECASE)
 # Use source-language object forms, Dutch loanwords and neutral vehicle makes.
-_DUTCH_OBJECT_TERMS = VEHICLE_MAKES | frozenset(
+_KNOWN_MAKES = VEHICLE_MAKES | VEHICLE_MAKE_ALIASES
+_DUTCH_OBJECT_TERMS = _KNOWN_MAKES | frozenset(
     term for forms in _OBJECTS.values() for term in forms.split()
 )
 _NEGATION_WORDS = " ".join(
@@ -432,10 +510,14 @@ def _preserve_homograph(match: re.Match[str]) -> bool:
     phrase = _phrase(match)
     before = match.start()
     left = match.string[max(0, before - 24) : before]
-    if phrase in {"rode", "met"} and _ENGLISH_SUBJECT.search(left):
+    if phrase in {"rode", "met", "rent"} and _ENGLISH_SUBJECT.search(left):
         return True
     if phrase == "kind" and _AFTER_ENGLISH_DETERMINER.search(left):
         return True
+    if phrase == "rent":
+        return _ENGLISH_RENT_PREFIX.search(left) is not None or (
+            _ENGLISH_RENT_SUFFIX.match(match.string, match.end()) is not None
+        )
     if phrase == "rode":
         following = _NEXT_VISUAL_WORD.match(match.string, match.end())
         return following is None or following[1].lower() not in _DUTCH_OBJECT_TERMS
@@ -459,15 +541,19 @@ def is_proper_name(match: re.Match[str]) -> bool:
     if all(word in _VISUAL for word in words):
         return False
     # Colour descriptions of known vehicle makes remain visual phrases in any position.
-    return words[0] not in _COLOR_WORDS or words[1] not in _VEHICLE_WORDS
+    return words[0] not in _COLOR_WORDS or words[1] not in _KNOWN_MAKES
 
 
 def detect_temporal(query: str) -> bool:
     normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in query.split())
-    for start, end, alias in temporal_aliases(normalized):
-        source = normalized[start:end]
-        if alias != source and not _SLASH_DATE.fullmatch(source):
-            return True
+    for match in _TEMPORAL_PATTERN.finditer(normalized):
+        if match["english_span"] or _SLASH_DATE.fullmatch(match[0]):
+            continue
+        if match["month_name"] in _SHARED_MONTHS and not (match["date_bound"] or match["first_date"]):
+            continue
+        if match["span_month"] in _SHARED_MONTHS and match["prep"] == "in":
+            continue
+        return True
     return False
 
 

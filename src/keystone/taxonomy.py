@@ -290,6 +290,9 @@ VEHICLE_MAKES = frozenset(
     }
 )
 
+# Also recognized as make hints, even when not used as object-filter keywords.
+VEHICLE_MAKE_ALIASES = frozenset({"chevy", "vw", "volvo", "gmc", "ram", "dodge"})
+
 OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
     "person": frozenset(
         {

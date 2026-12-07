@@ -137,6 +137,9 @@ _DAY_RANGE_CONNECTORS = frozenset({"through", "thru", "to", "and"})
 _SINGLE_DAY_PREPS = frozenset({"on", "from", "since", "during"})
 _CLOCK_RANGE_CONNECTORS = frozenset({"and", "to", "through", "thru", "-"})
 _CLOCK_BOUNDS = frozenset({"since", "after", "before", "until", "till", "around", "at"})
+# Localized aliases opt into composition with an @ prefix. Keep the native
+# grammar and unmarked aliases from other profiles on their established paths.
+_DATE_CUTOFFS = {"@since": "since", "@after": "after", "@before": "before", "@until": "until"}
 _WEEKDAY_MODS: tuple[tuple[str, ...], ...] = (
     ("this", "past"),
     ("this",),
@@ -731,13 +734,15 @@ def _match_clock_bound(
 
 
 def _match_ago(
-    tokens: list[_Token], blocked: list[bool]
-) -> tuple[int, int, float, str] | None:
-    """Match ``[about|around] <qty> <unit> ago``."""
+    tokens: list[_Token], blocked: list[bool], *, localized: bool
+) -> tuple[int, int, float, str, str | None] | None:
+    """Match ``[about|around] <qty> <unit> ago``, or a localized cutoff."""
     for i in range(len(tokens)):
         if blocked[i]:
             continue
-        pos = i + 1 if tokens[i].norm in {"about", "around"} else i
+        word = tokens[i].norm
+        cutoff = _DATE_CUTOFFS.get(word) if localized else None
+        pos = i + 1 if cutoff or word in {"about", "around"} else i
         parsed_qty = _parse_qty_at(tokens, blocked, pos)
         if parsed_qty is None:
             continue
@@ -751,7 +756,7 @@ def _match_ago(
             continue
         ago_idx = after_qty + 1
         if _span_free(blocked, ago_idx, ago_idx + 1) and tokens[ago_idx].norm == "ago":
-            return i, ago_idx + 1, qty, unit
+            return i, ago_idx + 1, qty, unit, cutoff
     return None
 
 
@@ -793,8 +798,31 @@ def _match_single_day(
     return None
 
 
-def _match_daypart(tokens: list[_Token], blocked: list[bool]) -> tuple[int, int, str] | None:
-    """Match ``[in the | during the | this] (morning|afternoon|evening|night|tonight)``."""
+def _match_day_cutoff(
+    tokens: list[_Token], blocked: list[bool], today: datetime
+) -> tuple[int, int, datetime, str, str] | None:
+    for i, token in enumerate(tokens):
+        if not blocked[i] and (cutoff := _DATE_CUTOFFS.get(token.norm)):
+            if parsed := _parse_day_at(tokens, blocked, i + 1, today):
+                day, tag, hi, _ = parsed
+                return i, hi, day, tag, cutoff
+    return None
+
+
+def _cutoff_window(
+    mode: str, cutoff: datetime, now: datetime, *, calendar_day: bool
+) -> tuple[datetime, datetime]:
+    if mode in {"before", "until"}:
+        return datetime.fromtimestamp(0, UTC), min(cutoff, now)
+    if mode == "after" and calendar_day:
+        cutoff += timedelta(days=1)
+    return cutoff, now
+
+
+def _match_daypart(
+    tokens: list[_Token], blocked: list[bool], *, localized: bool, with_clock: bool
+) -> tuple[int, int, str] | None:
+    """Match a daypart, requiring an explicit alias opt-in when a clock was also parsed."""
     for i in range(len(tokens)):
         if blocked[i]:
             continue
@@ -805,8 +833,15 @@ def _match_daypart(tokens: list[_Token], blocked: list[bool]) -> tuple[int, int,
             pos += 2
         elif tokens[pos].norm == "this":
             pos += 1
-        if _span_free(blocked, pos, pos + 1) and tokens[pos].norm in _DAYPARTS:
-            return i, pos + 1, tokens[pos].norm
+        if not _span_free(blocked, pos, pos + 1):
+            continue
+        part = tokens[pos].norm
+        if localized and part.startswith("@"):
+            part = part[1:]
+        elif with_clock:
+            continue
+        if part in _DAYPARTS:
+            return i, pos + 1, part
     return None
 
 
@@ -886,6 +921,7 @@ def parse_time_window(
         if language is not None
         else (original, [])
     )
+    localized = language is not None
     blocked = _mark_protected(tokens)
     consumed = [False] * len(tokens)
 
@@ -897,7 +933,6 @@ def parse_time_window(
     start: datetime | None = None
     end: datetime | None = None
     tag = ""
-    explicit_clock = False
 
     # 1. Named calendar spans ("this week", "last week", "this past weekend", "last night")
     # Checked before rolling durations so "last week" maps to the previous calendar week (Mon-Mon).
@@ -991,12 +1026,12 @@ def parse_time_window(
             clock_kind = "bound"
             clock_spec = (mode, h, m)
             mark_consumed(lo, hi)
-        explicit_clock = clock_kind is not None
 
         # 4b. Relative "N units ago" ("two days ago", "a couple hours ago", "30 minutes ago")
-        if ago := _match_ago(tokens, blocked):
-            lo, hi, qty, unit = ago
-            elapsed_now = now.astimezone(UTC)
+        if ago := _match_ago(tokens, blocked, localized=localized):
+            lo, hi, qty, unit, cutoff = ago
+            elapsed_now = now.astimezone(UTC) if localized else now
+            target: datetime | None = None
             if qty == 0.5 and unit == "hour":
                 target = elapsed_now - timedelta(minutes=30)
                 start = target - timedelta(minutes=10)
@@ -1049,6 +1084,13 @@ def parse_time_window(
                     anchor_day = _shift_months(today, -months)
                     day_tag = f"{months}_months_ago"
                 has_day_anchor = True
+            if cutoff:
+                start, end = _cutoff_window(
+                    cutoff, target if target is not None else anchor_day, now,
+                    calendar_day=target is None,
+                )
+                tag = f"{tag or day_tag}_{cutoff}"
+                clock_applied = True
             mark_consumed(lo, hi)
 
         # 4c. Month-only anchor ("in November", "during Oct 2026")
@@ -1072,15 +1114,21 @@ def parse_time_window(
 
         # 4d. Single day anchor (weekday, today/yesterday, ISO date, "Dec 1", "12/1", "1st of Dec")
         if not has_day_anchor and not clock_applied:
-            if single_day := _match_single_day(tokens, blocked, today):
+            if localized and clock_kind is None and (bound := _match_day_cutoff(tokens, blocked, today)):
+                lo, hi, day, day_tag, mode = bound
+                start, end = _cutoff_window(mode, day, now, calendar_day=True)
+                tag = f"{day_tag}_{mode}"
+                clock_applied = True
+                mark_consumed(lo, hi)
+            elif single_day := _match_single_day(tokens, blocked, today):
                 lo, hi, anchor_day, day_tag = single_day
                 has_day_anchor = True
                 mark_consumed(lo, hi)
 
         # 4e. Daypart ("morning", "afternoon", "evening", "night", "tonight")
         daypart_name: str | None = None
-        if not clock_applied and clock_kind is None:
-            if dp := _match_daypart(tokens, blocked):
+        if not clock_applied and (clock_kind is None or localized):
+            if dp := _match_daypart(tokens, blocked, localized=localized, with_clock=clock_kind is not None):
                 lo, hi, daypart_name = dp
                 mark_consumed(lo, hi)
 
@@ -1088,14 +1136,27 @@ def parse_time_window(
         if not clock_applied:
             if clock_kind == "range":
                 sh, sm, eh, em = clock_spec
-                if language is not None and (sh, sm) == (eh, em):
+                if localized and (sh, sm) == (eh, em):
                     raise ValueError("The explicit clock range must select a non-empty time window")
                 start, end = _clock_range_on(anchor_day, sh, sm, eh, em)
+                if localized and daypart_name is not None:
+                    lo_h, hi_h = _DAYPARTS[daypart_name]
+                    if not (
+                        anchor_day + timedelta(hours=lo_h) <= start < end
+                        <= anchor_day + timedelta(hours=hi_h)
+                    ):
+                        raise ValueError("Explicit clock range conflicts with the daypart")
                 tag = f"{day_tag}_range".lstrip("_")
             elif clock_kind == "bound":
                 mode, h, m = clock_spec
+                if localized and daypart_name is not None:
+                    lo_h, hi_h = _DAYPARTS[daypart_name]
+                    if not lo_h <= h < hi_h:
+                        raise ValueError("Explicit clock time conflicts with the daypart")
                 clock = _clock_on(anchor_day, h, m)
-                later_than_now = _local_epoch_ms(clock, end=False) > now_epoch_ms
+                later_than_now = (
+                    _local_epoch_ms(clock, end=False) > now_epoch_ms if localized else clock > now
+                )
                 if mode == "since":
                     if not has_day_anchor and later_than_now:
                         clock -= timedelta(days=1)
@@ -1110,7 +1171,11 @@ def parse_time_window(
                 elif mode in {"before", "until", "till"}:
                     start, end = anchor_day, clock
                 else:
-                    start, end = _clock_radius(clock, mode)
+                    if localized:
+                        start, end = _clock_radius(clock, mode)
+                    else:
+                        radius = timedelta(minutes=30 if mode == "around" else 5)
+                        start, end = clock - radius, clock + radius
                 tag = f"{day_tag}_{mode}".lstrip("_")
             elif daypart_name is not None:
                 lo_h, hi_h = _DAYPARTS[daypart_name]
@@ -1135,13 +1200,12 @@ def parse_time_window(
         "visualQuery": language.strip_command(visual) if language is not None else visual
     }
     if start is not None and end is not None and tag:
-        start_ms = (
-            now_epoch_ms if start is now else _local_epoch_ms(start, end=False)
-        )
-        end_ms = (
-            now_epoch_ms if end is now else _local_epoch_ms(end, end=True)
-        )
-        if end_ms <= start_ms and (explicit_clock or language is not None):
-            raise ValueError("The search time window contains no elapsed time")
+        if localized:
+            start_ms = now_epoch_ms if start is now else _local_epoch_ms(start, end=False)
+            end_ms = now_epoch_ms if end is now else _local_epoch_ms(end, end=True)
+            if end_ms <= start_ms:
+                raise ValueError("The search time window contains no elapsed time")
+        else:
+            start_ms, end_ms = int(start.timestamp() * 1000), int(end.timestamp() * 1000)
         result.update(startTime=start_ms, endTime=end_ms, timeTag=tag)
     return result

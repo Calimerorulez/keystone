@@ -886,3 +886,34 @@ async def test_final_review_reconnect_and_intentional_restart(monkeypatch):
         await svc.stop()
     replacement.close.assert_awaited_once()
     new_media_session.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("query", "english"),
+    [
+        ("Vuilniswagen in de straat", "Garbage truck in the street"),
+        ("Bakfiets op de oprit", "Cargo bike in the driveway"),
+        ("Eekhoorn in de tuin", "Squirrel in the garden"),
+        ("Koerier bij de deur", "Courier near the door"),
+        ("Waar is de pakketbezorger", "Where is the delivery person"),
+    ],
+)
+async def test_review_ollama_translates_ordinary_title_case_words(monkeypatch, query, english):
+    translator = client()
+    request = AsyncMock(return_value=english)
+    monkeypatch.setattr(translator, "_request", request)
+    assert await translator.translate(query, DUTCH) == english
+    request.assert_awaited_once_with(query, "Dutch")
+
+
+async def test_review_ollama_preserves_case_sensitive_identifiers_and_names(monkeypatch):
+    translator = client()
+    request = AsyncMock(return_value='Cargo bike by <keep0> <keep1> <keep2> <keep3> <keep4> <keep5>')
+    monkeypatch.setattr(translator, "_request", request)
+    query = 'Bakfiets bij DHL eBike AX21 "De Schuur" blauwe raket Witte van Dijk'
+    assert await translator.translate(query, DUTCH, ("blauwe raket",)) == (
+        'Cargo bike by DHL eBike AX21 "De Schuur" blauwe raket Witte van Dijk'
+    )
+    request.assert_awaited_once_with(
+        'Bakfiets bij <keep0> <keep1> <keep2> <keep3> <keep4> <keep5>', "Dutch"
+    )

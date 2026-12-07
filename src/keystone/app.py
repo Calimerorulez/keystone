@@ -108,6 +108,7 @@ class KeystoneRuntime:
         self.control: ControlService | None = None
         self.worker: WorkerService | None = None
         self.search: SearchService | None = None
+        self._stopping = False
         self.aiport: AiPortService | None = None
         self.discovery: DiscoveryService | None = None
         self._mgmt_runner: web.AppRunner | None = None
@@ -329,6 +330,7 @@ class KeystoneRuntime:
         }
 
     async def start(self) -> None:
+        self._stopping = False
         if self.config.controller.trusted_peers:
             LOG.warning(
                 "controller.trusted_peers allows these additional Protect adoption sources: %s. "
@@ -462,7 +464,7 @@ class KeystoneRuntime:
             )
 
             async def _on_adopted() -> None:
-                if self.search is not None:
+                if not self._stopping and self.search is not None:
                     await self.search.start()
 
             def _on_reset_notify() -> None:
@@ -625,7 +627,7 @@ class KeystoneRuntime:
 
         if self.control is not None:
             await self.control.start()
-        if self.search is not None and self.config.embeddings.enabled:
+        if not self._stopping and self.search is not None and self.config.embeddings.enabled:
             await self.search.start()
 
         if self.store is not None:
@@ -650,8 +652,8 @@ class KeystoneRuntime:
             )
 
     async def stop(self) -> None:
-        # Detach search before the first await so an adoption callback cannot restart it.
-        search, self.search = self.search, None
+        # Keep the service reachable if an await is interrupted and shutdown must be retried.
+        self._stopping = True
         if self.control is not None:
             self.control.on_adopted = None
         if self._mgmt_runner is not None:
@@ -659,8 +661,9 @@ class KeystoneRuntime:
             self._mgmt_runner = None
         if self.control is not None:
             await self.control.stop()
-        if search is not None:
-            await search.stop()
+        if self.search is not None:
+            await self.search.stop()
+            self.search = None
         aiport_cleanup_ok = True
         if self.discovery is not None:
             await self.discovery.stop()

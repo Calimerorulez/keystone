@@ -14,12 +14,14 @@ import aiohttp
 
 from .config import SearchTranslationConfig
 from .languages import SearchLanguage, protected_spans
+from .taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES
 
 LOG = logging.getLogger(__name__)
 _MAX_QUERY_CHARS = 512
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_IN_FLIGHT = 4
 _REPLY_GRACE_SECONDS = 0.4
+_KNOWN_MAKES = VEHICLE_MAKES | VEHICLE_MAKE_ALIASES
 _PLACEHOLDER = re.compile(r"<keep[0-9]+>")
 _WORD_OR_IDENTIFIER = re.compile(
     r"(?<![\w-])(?:[0-9]+(?:[.,][0-9]+)+|[^\W_]+(?:[-'’][^\W_]+)*)(?![\w-])"
@@ -50,6 +52,7 @@ def _literal_candidates(text: str, language: SearchLanguage) -> Iterator[re.Matc
         word = match[0]
         if any(c.isdigit() for c in word) or (
             not word.islower()
+            and (not word.istitle() or word.lower() in _KNOWN_MAKES)
             and not _NEGATION.search(word)
             and not language.has_negation(word)
             and not language.is_visual_term(word)
