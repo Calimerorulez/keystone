@@ -374,7 +374,7 @@ def _clock(value: str, daypart: str | None, *, range_end: bool = False) -> str:
         allowed = (*hours, at_boundary) if range_end and minute == 0 else hours
         # A leading zero or an hour with minutes is an explicit 24-hour time.
         if not separator and not hour_text.startswith("0") and 1 <= hour <= 12:
-            hour = next((h for h in hours if h % 12 == hour % 12), hour)
+            hour = next((h for h in allowed if h % 12 == hour % 12), hour)
         if hour not in allowed:
             raise ValueError(f"Explicit clock time conflicts with the {daypart} daypart")
     return f"{hour:02d}:{minute:02d}"

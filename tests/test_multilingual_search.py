@@ -686,7 +686,9 @@ def test_review_english_nouns_do_not_prove_dutch(word):
     [
         ("rode auto gisteravond om acht uur", "2026-12-03 22:00", "2026-12-02 19:55", "2026-12-02 20:05"),
         ("rode auto gistermiddag om drie uur", "2026-12-03 22:00", "2026-12-02 14:55", "2026-12-02 15:05"),
+        ("rode auto vanmiddag tussen 4 en 6 uur", "2026-12-03 22:00", "2026-12-03 16:00", "2026-12-03 18:00"),
         ("rode auto vanavond tussen 7 en 9 uur", "2026-12-03 22:00", "2026-12-03 19:00", "2026-12-03 21:00"),
+        ("rode auto vanavond tussen 10 en 12 uur", "2026-12-03 22:00", "2026-12-03 22:00", "2026-12-04 00:00"),
         ("rode auto gisteren tussen 7 en 9 uur in de avond", "2026-12-03 22:00", "2026-12-02 19:00", "2026-12-02 21:00"),
         ("rode auto gisterochtend om acht uur", "2026-12-03 22:00", "2026-12-02 07:55", "2026-12-02 08:05"),
         ("rode auto gistermiddag om twaalf uur", "2026-12-03 22:00", "2026-12-02 11:55", "2026-12-02 12:05"),
