@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from PIL import Image
@@ -123,6 +123,19 @@ class Detection:
     box_norm: tuple[float, float, float, float]  # [x1, y1, x2, y2] in 0..1
     vehicle_type: str | None = None
     plate: PlateDetection | None = None
+    from_crop: bool = False
+    clip_verified: bool = False
+
+
+def box_norm_to_1000(box: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
+    """Convert normalized ``(x1, y1, x2, y2)`` to Protect 0..1000 integer ``(x, y, w, h)``."""
+    x1, y1, x2, y2 = box
+    return (
+        int(round(x1 * 1000.0)),
+        int(round(y1 * 1000.0)),
+        max(1, int(round((x2 - x1) * 1000.0))),
+        max(1, int(round((y2 - y1) * 1000.0))),
+    )
 
 
 def _iou_norm(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -162,6 +175,18 @@ def _frame_edges(box: tuple[float, float, float, float]) -> set[tuple[str, int]]
         if near:
             edges.update((edge, tenth) for tenth in range(max(0, int(lo * 10)), min(9, int(hi * 10)) + 1))
     return edges
+
+
+def jpeg_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
+    """Read (width, height) from an image header without decoding pixels, or None if invalid."""
+    if not image_bytes:
+        return None
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            w, h = img.size
+    except (OSError, ValueError):
+        return None
+    return (w, h) if w > 0 and h > 0 else None
 
 
 def _decode_rgb(frame_bytes: bytes) -> Image.Image | None:
@@ -287,16 +312,78 @@ class YoloxDetector:
         await self.prepare()
         return await asyncio.to_thread(self._detect_sync, image_bytes)
 
+    async def detect_crops(
+        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+    ) -> list[Detection]:
+        """Detect inside normalized [x1, y1, x2, y2] crops, with boxes on the whole image.
+
+        Objects cut by a crop edge inside the image are dropped: the whole-image pass sees them.
+        """
+        await self.prepare()
+        return await asyncio.to_thread(self._detect_crops_sync, image_bytes, crops)
+
+    def crop_size_for_dimensions(self, width: int, height: int) -> tuple[float, float] | None:
+        """Normalized size of a square crop at the model input, if it shows 1.5x the detail."""
+        if width <= 0 or height <= 0 or max(width, height) < 1.5 * self.input_size:
+            return None
+        side = min(self.input_size, width, height)
+        return side / width, side / height
+
+    def crop_size(self, image_bytes: bytes) -> tuple[float, float] | None:
+        """Normalized size of a square crop at the model input, if it shows 1.5x the detail.
+
+        A whole-image pass shrinks a 1920-pixel frame threefold, losing small objects.
+        """
+        dims = jpeg_dimensions(image_bytes)
+        return self.crop_size_for_dimensions(*dims) if dims is not None else None
+
     def _detect_sync(self, image_bytes: bytes) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
-            orig_w, orig_h = rgb.size
-            if orig_w <= 0 or orig_h <= 0:
-                return []
-            ratio = min(self.input_size / orig_w, self.input_size / orig_h)
-            new_w = max(1, int(round(orig_w * ratio)))
-            new_h = max(1, int(round(orig_h * ratio)))
-            resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        return self._detections(rgb, (0, 0, *rgb.size), rgb.size)
+
+    def _detect_crops_sync(
+        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+    ) -> list[Detection]:
+        with Image.open(BytesIO(image_bytes)) as img:
+            rgb = img.convert("RGB")
+        w, h = rgb.size
+        found: list[Detection] = []
+        for x1, y1, x2, y2 in crops:
+            left = max(0, min(w, round(x1 * w)))
+            top = max(0, min(h, round(y1 * h)))
+            right = max(0, min(w, round(x2 * w)))
+            bottom = max(0, min(h, round(y2 * h)))
+            if right <= left or bottom <= top:
+                continue
+            bounds = (left, top, right, bottom)
+            found.extend(self._detections(rgb.crop(bounds), bounds, (w, h), from_crop=True))
+        # Crops can overlap, so an object inside two of them is found twice.
+        out: list[Detection] = []
+        for obj_type in dict.fromkeys(d.object_type for d in found):
+            group = [d for d in found if d.object_type == obj_type]
+            boxes = np.array([d.box_norm for d in group], dtype=np.float32)
+            scores = np.array([d.confidence for d in group], dtype=np.float32)
+            out.extend(group[i] for i in _nms(boxes, scores, self.nms_threshold))
+        return out
+
+    def _detections(
+        self,
+        image: Image.Image,
+        bounds: tuple[int, int, int, int],
+        size: tuple[int, int],
+        *,
+        from_crop: bool = False,
+    ) -> list[Detection]:
+        """Run YOLOX on ``image``, which covers pixel ``bounds`` of a frame of ``size``."""
+        crop_w, crop_h = image.size
+        orig_w, orig_h = size
+        if crop_w <= 0 or crop_h <= 0:
+            return []
+        ratio = min(self.input_size / crop_w, self.input_size / crop_h)
+        new_w = max(1, int(round(crop_w * ratio)))
+        new_h = max(1, int(round(crop_h * ratio)))
+        resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
         # Official YOLOX preprocessing: BGR, 0..255 float32, padded with 114
         canvas = np.full((self.input_size, self.input_size, 3), 114.0, dtype=np.float32)
@@ -325,10 +412,10 @@ class YoloxDetector:
         scores_f = scores[mask]
 
         cx, cy, bw, bh = pred_f[:, 0], pred_f[:, 1], pred_f[:, 2], pred_f[:, 3]
-        x1 = np.clip((cx - bw * 0.5) / ratio, 0.0, orig_w)
-        y1 = np.clip((cy - bh * 0.5) / ratio, 0.0, orig_h)
-        x2 = np.clip((cx + bw * 0.5) / ratio, 0.0, orig_w)
-        y2 = np.clip((cy + bh * 0.5) / ratio, 0.0, orig_h)
+        x1 = np.clip((cx - bw * 0.5) / ratio, 0.0, crop_w)
+        y1 = np.clip((cy - bh * 0.5) / ratio, 0.0, crop_h)
+        x2 = np.clip((cx + bw * 0.5) / ratio, 0.0, crop_w)
+        y2 = np.clip((cy + bh * 0.5) / ratio, 0.0, crop_h)
         boxes_xyxy = np.stack((x1, y1, x2, y2), axis=1)
 
         out: list[Detection] = []
@@ -344,6 +431,8 @@ class YoloxDetector:
         # frame so aiport.analyze_max_width=416/640 keeps the same normalized minimum size
         # instead of silently discarding small/distant objects.
         min_side_px = _MIN_BOX_PX_AT_REF_WIDTH * min(1.0, orig_w / _REF_ANALYZE_WIDTH)
+        left, top, right, bottom = bounds
+        margin = 0.01 * max(crop_w, crop_h)
 
         for obj_type, indices in grouped.items():
             idx_arr = np.array(indices, dtype=np.int64)
@@ -353,13 +442,13 @@ class YoloxDetector:
                 bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
                 if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
                     continue
-                nx1, ny1, nx2, ny2 = bx1 / orig_w, by1 / orig_h, bx2 / orig_w, by2 / orig_h
-                box_1000 = (
-                    int(round(nx1 * 1000.0)),
-                    int(round(ny1 * 1000.0)),
-                    max(1, int(round((nx2 - nx1) * 1000.0))),
-                    max(1, int(round((ny2 - ny1) * 1000.0))),
-                )
+                if ((left > 0 and bx1 <= margin) or (top > 0 and by1 <= margin)
+                        or (right < orig_w and bx2 >= crop_w - margin)
+                        or (bottom < orig_h and by2 >= crop_h - margin)):
+                    continue  # cut by a crop edge inside the frame
+                nx1, ny1 = (bx1 + left) / orig_w, (by1 + top) / orig_h
+                nx2, ny2 = (bx2 + left) / orig_w, (by2 + top) / orig_h
+                box_1000 = box_norm_to_1000((nx1, ny1, nx2, ny2))
                 _, vtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
                 out.append(
                     Detection(
@@ -368,6 +457,7 @@ class YoloxDetector:
                         box_1000=box_1000,
                         box_norm=(nx1, ny1, nx2, ny2),
                         vehicle_type=vtype,
+                        from_crop=from_crop,
                     )
                 )
         return out
@@ -427,6 +517,14 @@ def _exposure_gain(previous: np.ndarray, current: np.ndarray) -> float:
 
 
 _MAX_BLACKOUT_FRAMES = 3
+MOTION_GRID_SHAPE = (90, 160)
+
+
+class MotionZoneMask(NamedTuple):
+    """Rasterized Protect smart-zone and exclude-zone masks on the MotionGate grid."""
+
+    allow: np.ndarray | None = None
+    exclude: np.ndarray | None = None
 
 
 class MotionGate:
@@ -454,7 +552,7 @@ class MotionGate:
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
-            thumb = img.resize((160, 90), Image.Resampling.BILINEAR)
+            thumb = img.resize((MOTION_GRID_SHAPE[1], MOTION_GRID_SHAPE[0]), Image.Resampling.BILINEAR)
             gray = np.asarray(thumb.convert("L"), dtype=np.float32)
         # Sample the perimeter so a close, colorful object in the middle of the frame
         # cannot by itself look like the camera switched out of monochrome IR.
@@ -602,6 +700,147 @@ class MotionGate:
         if float(np.median(core_diff)) >= min_core_median:
             return True
         return float(np.mean(core_diff >= pixel_delta)) >= min_core_fraction
+
+    def motion_blobs(
+        self,
+        limit: int,
+        exclude: Sequence[tuple[float, float, float, float]] = (),
+        *,
+        mask: MotionZoneMask | None = None,
+        pixel_delta: float = 18.0,
+        fg_delta: float = 14.0,
+        min_cells: int = 8,
+        max_area_fraction: float = 0.15,
+    ) -> list[tuple[float, float, float, float]]:
+        """Compact foreground-moving connected-component boxes outside ``exclude`` and inside ``mask``.
+
+        Intersecting frame-to-frame motion with background foreground drops disoccluded empty wakes
+        left behind moving people/vehicles, while requiring contiguous cells rejects scattered wind
+        or sensor noise and keeps separate movers from being straddled onto dropped crop edges.
+        Zone masks are evaluated on each extracted component (center for exclude zones, center or
+        bottom-center for smart zones) so boundary objects keep all their motion cells.
+        """
+        delta = self._last_local_delta
+        bg_delta = self._last_bg_delta
+        if self.scene_transition or delta is None or bg_delta is None or limit <= 0:
+            return []
+        min_count = max(1, int(min_cells))
+        active = np.abs(delta - self._local_shift) >= pixel_delta
+        active &= np.abs(bg_delta - float(np.median(bg_delta))) >= fg_delta
+        for box in exclude:
+            x1, y1, x2, y2 = _roi_bounds(active.shape, box)
+            active[y1:y2, x1:x2] = False
+        if int(active.sum()) < min_count:
+            return []
+        allow = mask.allow if mask is not None and mask.allow is not None and mask.allow.shape == active.shape else None
+        excl = mask.exclude if mask is not None and mask.exclude is not None and mask.exclude.shape == active.shape else None
+        if allow is not None and not (np.any(active & allow) or np.any(active[:-1] & allow[1:])):
+            return []
+        if excl is not None and not np.any(active & ~excl):
+            return []
+        rows, cols = active.shape
+        visited = np.zeros_like(active, dtype=bool)
+        comps: list[tuple[int, int, int, int, int]] = []
+        ys, xs = np.nonzero(active)
+        for y0, x0 in zip(ys.tolist(), xs.tolist(), strict=True):
+            if visited[y0, x0]:
+                continue
+            stack = [(y0, x0)]
+            visited[y0, x0] = True
+            min_y = max_y = y0
+            min_x = max_x = x0
+            count = 0
+            while stack:
+                y, x = stack.pop()
+                count += 1
+                if y < min_y:
+                    min_y = y
+                elif y > max_y:
+                    max_y = y
+                if x < min_x:
+                    min_x = x
+                elif x > max_x:
+                    max_x = x
+                for ny in range(max(0, y - 1), min(rows, y + 2)):
+                    for nx in range(max(0, x - 1), min(cols, x + 2)):
+                        if active[ny, nx] and not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            stack.append((ny, nx))
+            if count < min_count:
+                continue
+            area_frac = ((max_y + 1 - min_y) * (max_x + 1 - min_x)) / active.size
+            if area_frac > max_area_fraction:
+                continue
+            cx = (min_x + max_x) // 2
+            cy = (min_y + max_y) // 2
+            if excl is not None and excl[cy, cx]:
+                continue
+            if allow is not None and not (allow[cy, cx] or allow[max_y, cx] or allow[min(rows - 1, max_y + 1), cx]):
+                continue
+            comps.append((count, min_x, min_y, max_x + 1, max_y + 1))
+        comps.sort(reverse=True)
+        return [(x1 / cols, y1 / rows, x2 / cols, y2 / rows) for _, x1, y1, x2, y2 in comps[:limit]]
+
+
+def center_crop_box(
+    box: tuple[float, float, float, float], width: float, height: float,
+) -> tuple[float, float, float, float]:
+    """Center a normalized ``width`` x ``height`` crop on ``box`` and clamp inside ``[0, 1]``."""
+    width = min(1.0, max(0.0, width))
+    height = min(1.0, max(0.0, height))
+    x1 = min(max((box[0] + box[2]) * 0.5 - width * 0.5, 0.0), 1.0 - width)
+    y1 = min(max((box[1] + box[3]) * 0.5 - height * 0.5, 0.0), 1.0 - height)
+    return (x1, y1, x1 + width, y1 + height)
+
+
+def _polygon_mask(shape: tuple[int, int], polygon: list[tuple[float, float]]) -> np.ndarray:
+    """Vectorized ray-casting mask for cell centers on a ``(rows, cols)`` grid in 0..1000 coords."""
+    rows, cols = shape
+    px = ((np.arange(cols, dtype=np.float32) + 0.5) * (1000.0 / cols))[None, :]
+    py = ((np.arange(rows, dtype=np.float32) + 0.5) * (1000.0 / rows))[:, None]
+    inside = np.zeros(shape, dtype=bool)
+    x1, y1 = polygon[-1]
+    for x2, y2 in polygon:
+        if y1 != y2:
+            crosses = (y1 > py) != (y2 > py)
+            x_int = (x2 - x1) * (py - y1) / (y2 - y1) + x1
+            inside ^= crosses & (px < x_int)
+        x1, y1 = x2, y2
+    return inside
+
+
+def build_motion_zone_mask(
+    shape: tuple[int, int],
+    zones: list[SmartZone] | None,
+    exclude_zones: list[SmartZone],
+    object_types: set[str] | frozenset[str],
+    *,
+    has_lines_or_loiter: bool = False,
+) -> MotionZoneMask | None:
+    """Smart-zone and exclude-zone masks on the MotionGate grid for ``object_types``."""
+    allow: np.ndarray | None = None
+    if zones is not None and not has_lines_or_loiter:
+        allowed = np.zeros(shape, dtype=bool)
+        for z in zones:
+            if z.object_types is not None and not (object_types & z.object_types):
+                continue
+            if len(z.polygon) < 3:
+                allowed[:] = True
+                break
+            allowed |= _polygon_mask(shape, z.polygon)
+        allow = allowed
+    excl: np.ndarray | None = None
+    for ez in exclude_zones:
+        if len(ez.polygon) < 3:
+            continue
+        if ez.object_types is not None and not (object_types <= ez.object_types):
+            continue
+        if excl is None:
+            excl = np.zeros(shape, dtype=bool)
+        excl |= _polygon_mask(shape, ez.polygon)
+    if allow is None and excl is None:
+        return None
+    return MotionZoneMask(allow=allow, exclude=excl)
 
 
 class SnapshotRingBuffer:
@@ -960,6 +1199,7 @@ class _Track:
     wake_hits: int = 0
     missed_frames: int = 0
     has_moved: bool = False  # moved since it appeared or woke
+    from_crop: bool = False  # last seen via snapshot-resolution motion crop
     first_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)  # box when this event first saw it
     first_motion_ms: int = 0  # motion-clock time of first_box_norm (matches motion.t_ms)
     reentry_pending: bool = False  # defer reporting while checking whether this arrival is a return
@@ -1342,6 +1582,19 @@ class SmartDetectTracker:
             tr.object_type == "person" and not tr.stationary for tr in self._tracks.values()
         )
 
+    def crop_focus_boxes(
+        self, object_types: set[str] | frozenset[str], limit: int,
+    ) -> list[tuple[float, float, float, float]]:
+        """Boxes of active, non-stationary crop-discovered tracks to keep re-scanning if they pause."""
+        if limit <= 0 or not object_types:
+            return []
+        active = [
+            tr for tr in self._tracks.values()
+            if tr.from_crop and not tr.stationary and tr.object_type in object_types
+        ]
+        active.sort(key=lambda tr: (tr.last_seen_ms, tr.confidence), reverse=True)
+        return [tr.box_norm for tr in active[:limit]]
+
     def matches_zone(self, det: Detection) -> bool:
         """True when ``det`` is allowed and falls inside at least one non-excluded zone."""
         return bool(self._matching_zones(det))
@@ -1674,7 +1927,30 @@ class SmartDetectTracker:
             for tid, tr in self._tracks.items():
                 if tr.object_type == det.object_type and (cost := self._motion_cost(tr, det, motion_ms)) is not None:
                     costs[index, tid] = cost
-        return min_cost_matching(costs)
+        matches = min_cost_matching(costs)
+        # Second pass: a fast crop-tracked mover (e.g. a darting animal) can stop abruptly right
+        # where it was last seen, falling outside its constant-velocity prediction. Only pair
+        # still-unmatched detections and active tracks so valid Kalman predictions always win.
+        matched_tids = set(matches.values())
+        fallback: dict[tuple[int, int], float] = {}
+        for index, (det, _) in enumerate(filtered):
+            if index in matches:
+                continue
+            for tid, tr in self._tracks.items():
+                if (
+                    tid in matched_tids
+                    or tr.object_type != det.object_type
+                    or tr.stationary
+                    or tr.missed_frames
+                    or not (tr.from_crop or det.from_crop)
+                ):
+                    continue
+                overlap = _iou_norm(tr.box_norm, det.box_norm)
+                if overlap >= 0.5:
+                    fallback[index, tid] = MATCH_GATE * (1.0 - overlap)
+        if fallback:
+            matches.update(min_cost_matching(fallback))
+        return matches
 
     def _track_appearance(self, tr: _Track) -> np.ndarray | None:
         if tr.appearance_wall_ms != tr.best_wall_ms:
@@ -1897,7 +2173,8 @@ class SmartDetectTracker:
                     if waking and was_camera_motion and self._event_tracks.get(best_tid) is tr:
                         # Freeze the old fragment at its last actual sighting, just before rekeying.
                         self._event_tracks[best_tid] = deepcopy(tr)
-                elif tr.motion is None:  # just reattached: its old velocity is stale
+                elif tr.motion is None or tr.motion.match_cost(det.box_norm, motion_ms) is None:
+                    # Just reattached or stopped abruptly after a fast move: reset stale velocity.
                     tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
                 else:
                     tr.motion.correct(det.box_norm, motion_ms)
@@ -1913,6 +2190,8 @@ class SmartDetectTracker:
                 if det.vehicle_type:
                     tr.vehicle_type = det.vehicle_type
 
+                was_from_crop = tr.from_crop
+                tr.from_crop = det.from_crop
                 if det.plate is not None:
                     self.set_plate(best_tid, det.plate.text, det.plate.confidence, det.plate.candidates)
 
@@ -1952,15 +2231,16 @@ class SmartDetectTracker:
                 moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
                 anchor_locked = False
                 if not tr.confirmed:
-                    has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
-                    if not has_motion:
-                        del self._tracks[best_tid]
-                        continue
                     has_fg = (
                         exempt
                         or box_foreground_fn is None
                         or box_foreground_fn(det.box_norm)
                     )
+                    has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
+                    # A small object first spotted moving in a crop can pause before frame 2 confirms it.
+                    if not has_motion and not (was_from_crop and det.from_crop and has_fg):
+                        del self._tracks[best_tid]
+                        continue
                     clear_move = iou_anchor < 0.65 or shift_anchor >= self.wake_shift
                     if not has_fg and not clear_move:
                         # Interior still matches the static background and the box has not
@@ -2050,6 +2330,7 @@ class SmartDetectTracker:
                     first_motion_ms=motion_ms,
                     reentry_pending=index in waiting,
                     motion=self._kinematics(det.object_type, det.box_norm, motion_ms),
+                    from_crop=det.from_crop,
                 )
                 self._tracks[tid] = tr
                 if det.plate is not None:
