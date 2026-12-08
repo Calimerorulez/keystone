@@ -8,7 +8,8 @@
 | Fork `feature/multilingual-search` | `a4b0c73` | Preserved on its branch. |
 | Fork `integration/multilingual-search` | `eb5f8e6` | Preserved on its branch. |
 | Fork `submission/multilingual-search-187` | `f1cbf59ba8036124cc32db6537d2e6d013776059` | Range-end fix present in source and tests at v0.1.11. |
-| Previously validated 0.1.9 build | `e91db80dc3c94333c77478859811e968dae50d93` | Comparison baseline. Current installation awaits host verification. |
+| Actual production 0.1.10 | `4cdc3448326cb6a44ffa4b927a1b75181ae39a7f` | Native package identified during resumed preflight. v0.1.11 is 20 commits ahead. |
+| Previously validated 0.1.9 build | `e91db80dc3c94333c77478859811e968dae50d93` | Historical #187 comparison baseline. Production now runs the newer native build listed above. |
 | LPR01 local `feature/lpr-dutch-plate-formats` | `31c33411366f68f02fe8d3ec481f4830f3d3d96f` | Separate clean worktree. Not present among fork remote branches. No changes were made to it. |
 | Local `tools/protect-live-search-validation` | `f0bf83d19a2f66f6a53b59527261fa7adb867998` | Independent opt-in test tooling. Runtime branch does not require the tool. |
 | Upstream `main` | `6ebdb322f4e32b20f77bed5a690a3884baf63698` | One post-release commit with README and metadata changes. |
@@ -43,3 +44,8 @@ See the complete [v0.1.10 notes](https://github.com/seeARMS/keystone/releases/ta
 - Open issues #96 and #291 describe Protect search-host/indexing and post-adoption routing behavior. #141 is closed as a Protect failover behavior. #142 covers delayed first search during cold semantic-index build. These reports do not establish UNVR memory pressure. See [#96](https://github.com/seeARMS/keystone/issues/96), [#291](https://github.com/seeARMS/keystone/issues/291), [#141](https://github.com/seeARMS/keystone/issues/141) and [#142](https://github.com/seeARMS/keystone/issues/142).
 
 See [UNVR resource analysis](UNVR_RESOURCE_ANALYSIS.md) for shutdown hypotheses and [open findings](OPEN_FINDINGS.md) for the evidence required to evaluate them.
+
+
+## Scope against actual production
+
+The current 0.1.10 source contains Dutch Find Anything, the v0.1.10 AI Port handshake fix, and the 50-slot retroactive target. The remaining 20 commits add the other languages and operational changes listed above. The release has no change to the packaged native search DB schema SQL from the actual installed revision. The isolated production-dump restore confirmed current extensions and indexes. Effective retroactive processing is off and its target stays 50. Substream discovery becomes true by default in v0.1.11 while the installed configuration leaves AI Port disabled. The candidate kept the local Ollama model and OpenAI CLIP model with GPU OpenVINO.

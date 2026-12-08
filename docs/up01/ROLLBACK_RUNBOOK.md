@@ -2,7 +2,7 @@
 
 ## Production prerequisites
 
-Production backup and target-equivalent restore validation are pending. The local synthetic PostgreSQL/pgvector and SQLite restore passed, as did local wheel rollback through MockProtect. Start on the verified Keystone host while the production service is stopped. Use the site-approved backup location and record free space and inodes for the actual state mounts, venv, model cache, PostgreSQL and destination. Compare measured allocated and apparent sizes against free space. Provision headroom for the dump, preserved previous release and isolated restoration. Keep all capture artifacts under a root-only directory with `umask 077`. Keep the backup private and outside the public fork.
+The actual 0.1.10 installation was backed up with production inactive. The LXC lacked headroom for a second copy, so the permitted Proxmox route streamed backups to its local root-only storage. Both checksum manifests, archive integrity and required archive entries were verified. The private backup location is recorded in the operator handoff. Keep all artifacts outside Git. Refresh the backup or verify its age at the next deployment review.
 
 Record the source commit, the service's running Python path and exact wheel when available, full package metadata and dependency hashes, any system-level Intel packages and device mappings. Inventory the actual unit and drop-ins, service account, environment file paths and owners, state and data mounts, symlinks, ACLs and modes. Preserve protected files directly without printing their contents. Record hashes for config, device-state, certs and keys in the private manifest. Preserve model caches and the effective CLIP and vision configuration. Copy native state with metadata preservation using the site's archive procedure, including external mounts identified in inventory. Keep the existing venv at its original path or validate that the deployer preserves an immutable restorable version. A venv can contain absolute paths.
 
@@ -29,6 +29,22 @@ pg_restore --list "$UP01_BACKUP_DIR/search.dump" >"$UP01_BACKUP_DIR/search.toc"
 pg_restore --single-transaction --exit-on-error \
   --dbname="$UP01_RESTORE_DB" "$UP01_BACKUP_DIR/search.dump"
 ```
+
+## Target-equivalent recovery tested
+
+The file archive contains the native venv, installed package, source tree, configuration, service unit, adoption identity, certificates, PostgreSQL configuration and Keystone model cache with ownership and ACL/xattr metadata. A second verified archive contains the configured local Ollama model manifest and all referenced blobs. A custom PostgreSQL dump includes the search schema and indexes. Protected globals include role material. SQLite was backed up through its online backup API and recovered separately from the native-file archive.
+
+The actual PostgreSQL dump was restored as a single transaction in PostgreSQL 17 on Debian 13 with the production socket and data paths hidden. The original public table count, row count and deterministic row fingerprint, extension set, valid indexes and the Protect role's read access matched. The actual SQLite snapshot passed integrity checking. Production unit, native package inventory, config and adoption hashes matched the protected backup after staging.
+
+Rollback of the staged executable was an atomic pointer switch back to the untouched 0.1.10 venv extracted from the archive, followed by a clean start and SIGTERM shutdown under a separate network-isolated systemd unit:
+
+```bash
+ln -s versions/prior "$UP01_ISOLATED_STAGE/.current-rollback"
+mv -Tf "$UP01_ISOLATED_STAGE/.current-rollback" "$UP01_ISOLATED_STAGE/current"
+"$UP01_ISOLATED_STAGE/current/bin/python" -I -m keystone.cli --version
+```
+
+The live native installation has no such release pointer. Production activation and rollback commands are gated on a verified locked deployer for that layout. Keep the recovered application artifacts and existing PostgreSQL available while validating that path.
 
 ## Rollback during the approved change window
 

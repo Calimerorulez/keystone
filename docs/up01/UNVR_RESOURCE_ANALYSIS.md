@@ -20,4 +20,6 @@ For Protect 7.4.114, the upstream maintainer reported in closed #141 that discon
 
 ## Current baseline
 
-No sample was collected. The previously documented jump route and direct endpoints answered SSH but rejected the existing batch authentication. No settings were changed. Collect the [read-only baseline](MONITORING_PLAN.md) while the service is confirmed stopped. Verify current OS and Protect versions. Review camera health and the recording timeline in Protect during the sampling interval without issuing writes.
+Three read-only windows on 8 December 2026 found continued intermittent swapping with the Keystone production unit inactive. Compared with the historical pre-reboot incident, available memory recovered, load and disk wait were low, and the previously slow HDD queue stayed short. Swap occupancy was higher than in the historical immediate post-reboot sample and rose modestly during the new windows. These observations establish that some swap activity occurs without Keystone serving Protect. They leave the earlier episode and any effect of a controlled activation unresolved. Full readings, process PSS and log-coverage limits are in the private operator report.
+
+The UNVR package inventory verified Protect 7.4.114 and UniFi Core 6.1.36. The service was active. File-level log samples covered AI processors, search-host election and recorder storage. Camera-by-camera recording continuity remains a separate UI check. See [monitoring results](MONITORING_RESULTS.md) for checkpoint status.

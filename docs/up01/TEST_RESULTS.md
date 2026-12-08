@@ -39,4 +39,20 @@ Encode one `NL_PARSE` UCP4 request per query with fixture CLIP text embeddings. 
 
 Synthetic PostgreSQL 17.9 with pgvector 0.8.2 ran over a private Unix socket. A custom `pg_dump` restored into an empty database with matching rows, HNSW index, read permissions and nearest-neighbor result. The installed v0.1.11 wheel detected a real local PostgreSQL role connection via `SearchDbMonitor`. SQLite WAL online backup passed `PRAGMA integrity_check` and restored the expected fixture row. See [rollback runbook](ROLLBACK_RUNBOOK.md). This exercise used no production snapshot.
 
-Both CPython minors resolved Linux x86_64 wheels for `onnxruntime-openvino 1.24.1`, OpenVINO 2026.5.0 and OpenVINO GenAI 2026.5.0.0. Archive inspection found 314 shared module paths between the standard ONNX Runtime 1.32.0 and the OpenVINO wheel on both minors. The native installer intentionally replaces the distribution supplying the import. These checks cover packaging availability only. The physical LXC, Intel acceleration, effective config, target service-unit behavior and Deploy/Rollback on that host still need access and verification.
+Both CPython minors resolved Linux x86_64 wheels for `onnxruntime-openvino 1.24.1`, OpenVINO 2026.5.0 and OpenVINO GenAI 2026.5.0.0. Archive inspection found 314 shared module paths between the standard ONNX Runtime 1.32.0 and the OpenVINO wheel on both minors. The native installer intentionally replaces the distribution supplying the import. These checks cover packaging availability only. The local archive checks alone could not verify the physical LXC or Intel acceleration. The resumed target-equivalent checks below supply additional evidence.
+
+
+## Resumed validation on target-equivalent Debian 13
+
+The stopped production baseline was Keystone 0.1.10 from `4cdc3448326cb6a44ffa4b927a1b75181ae39a7f`, Debian 13 x86_64 in LXC and Python 3.13.5. This supplements the historical 0.1.9 comparison. The production venv restored from backup served as the preserved prior runtime. Only the exact v0.1.11 wheel was installed in a staging copy using `pip --no-index --no-deps`. All other distribution names and versions matched. Both venvs returned the same expected metadata discrepancy on `pip check`: the native Intel installation supplies the `onnxruntime` import via `onnxruntime-openvino` instead of the standard distribution. No new dependency error was observed.
+
+| Check | Result |
+| --- | --- |
+| Native OpenVINO | 1.24.1 `onnxruntime-openvino`, OpenVINO 2026.5.0 and both OpenVINO/CPU execution providers visible. The same mapped Intel render device was available to the systemd service user. |
+| Actual inference | Both versions passed the small ONNX Add fixture through the OpenVINO EP with known output and recorded EP execution. The native OpenVINO `EXECUTION_DEVICES` confirmed GPU. Cached CLIP text produced finite 768-dimensional output with `OpenVINOExecutionProvider(GPU)` on both versions. |
+| Configuration | Effective local Ollama vision provider/model, OpenAI CLIP model/FP32, OpenVINO GPU, Find Anything settings, PostgreSQL sync and no retroactive work preserved. Retroactive queue target stays 50 and AI Port remains disabled. No model was downloaded or switched. |
+| Protocol | Two existing MockProtect lifecycle tests passed from the installed candidate inside a loopback-only unit. |
+| Systemd startup and shutdown | 0.1.10, v0.1.11 and the restored 0.1.10 each reached ready state and stopped cleanly via SIGTERM. These CLI smoke tests used blank state and no inference workload. |
+| Actual backup restore | The real PostgreSQL and SQLite backups passed the comparisons in [ROLLBACK_RUNBOOK.md](ROLLBACK_RUNBOOK.md). |
+
+GPU/CLIP/protocol tests peaked around 3 GiB in their staging cgroup and used no swap in the final run. Production execution through a locked deployer remains untested because the deployer was absent. The exact candidate SHA-256 and wheel content are known. Test sessions used separate state and no route to Protect.

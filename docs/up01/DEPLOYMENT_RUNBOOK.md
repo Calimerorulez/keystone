@@ -1,15 +1,26 @@
 # UP01 | Deployment runbook
 
-**Gate closed.** This runbook proposes the command path and lists the facts needed for an executable payload. The repo requires `origin/main`, passing GitHub Actions and the target's locked `keystone-deploy`. The branch is prepared separately. Keep the routine signed-off release identity at v0.1.11 with the UP01 documentation commit on top.
+**NO-GO.** The repo requires the fork's `origin/main`, successful CI and a locked `keystone-deploy`. No `keystone-deploy` was found in the target or hypervisor PATH, the native application paths, or the repository implementation. The observed production layout uses the native 0.1.10 venv and unit, with no immutable `current` layout. Issue #187 used `scripts/install.sh` against a pinned source checkout. That installer resolves dependencies, can reconcile PostgreSQL and starts the service. It does not establish a compliant production path for this candidate wheel.
 
-## Before requesting deployment approval
+## Verified candidate install
 
-1. Verify the stopped service, executable and unit paths, source/installed bytes, effective YAML plus environment overrides, model/cache artifacts, PostgreSQL and runtime. Reconcile the historical native installer layout with the repo-mandated deployer. Confirm that the deployer consumes the validated package and can lock the exact tested Git revision, preserve an Intel venv and reliably roll back. The previous #187 workflow has a different start and PostgreSQL reconciliation behavior. Confirm the installed deployer's invocation and executable path on this host.
-2. Complete [production backup inventory and recovery drill](ROLLBACK_RUNBOOK.md). Record the baseline index/data and hashes without emitting secrets.
-3. Use a disposable Debian 13 staging environment with the same Python architecture/version, OpenVINO packages, mapped render device and representative redacted legacy YAML and database restore. Block outbound production controller access at the staging boundary. Use its own test device identity, keys, state and test DB. Reuse the #187 staged package, exact artifacts, fixed clock/parsing cases, encoded UCP4 request and correlation checks. Rehearse systemd startup and stop, reconnect to fixture Protect, resource use and automatic rollback. Upgrade the staging fixture from the old wheel, handle search database health and prove existing vector rows/indexes. Prestage wheels and allow only cached or synthetic models.
-4. Compare resolved CLIP model, provider/dtype, vision provider/model, accelerated execution and FFmpeg behavior. Check both `pip check` and actual imported runtime and execution provider. Native Intel packaging replaces the standard ONNX Runtime wheel for its shared module. A missing distribution warning from `pip check` requires explicit reconciliation against the validated deployer and baseline. Installing the CPU wheel over an existing Intel import path is unsafe. Check whether retroactive work and AI Port substream discovery can activate; verify the approved effective settings before start.
-5. Obtain the current read-only [UNVR baseline](MONITORING_PLAN.md) with Keystone stopped. Check camera timelines and concurrent legitimate load. If multiple AI Keys exist, record the current elected search host and separate identities using read-only evidence before activation. Validate existing telemetry access and set the cadence to start on approved activation.
-6. Present the exact release and branch commit, stage results, verified backup/rollback evidence, and exact operator command. Wait for fresh `UP01_DEPLOY_APPROVED`. Any action that could start production belongs after the gate.
+The validated application-only staging command, run against a copy of the native venv in the same Debian 13 LXC, is below. The wheel is built from upstream v0.1.11 at `714708de48aff328ab8c4706e5e2c11ace8779ac`. Native ONNX Runtime OpenVINO stays installed. Package metadata and the before/after environment check are in [TEST_RESULTS.md](TEST_RESULTS.md).
+
+```bash
+printf '%s  %s\n' \
+  aa30933f6175b07399492fe1ba607bc43a0c5ae2205aacf71528f4e0cc6245bf "$UP01_WHEEL" | sha256sum -c
+"$UP01_STAGING_VENV/bin/python" -I -m pip install \
+  --no-index --no-deps --force-reinstall "$UP01_WHEEL"
+```
+
+The staged 0.1.10 → 0.1.11 → 0.1.10 test ran with loopback only, inaccessible production paths and unique fixture state. The target backup and real DB restore were verified. Three current UNVR baseline windows were collected. The stage checked effective OpenVINO, CLIP and Ollama settings. Retroactive processing stays off with target 50. AI Port stays off despite the upstream substream default.
+
+## Outstanding before approval
+
+1. Locate or provision the authorized locked deployer and verify its documented invocation on the native layout. Demonstrate that it fetches the exact reviewed fork-main revision, checks the pinned wheel hash, preserves the Intel venv, indexes and effective configuration, and can revert to an independently preserved 0.1.10 release. Rehearse that exact deployer and rollback in the isolated environment. The temporary staging upgrade above is the tested package step only.
+2. Confirm recording continuity per camera and identify the existing search host if multiple AI Keys are present. Verify which existing collector can carry the full monitoring window. A read-only Prometheus target check found no direct UNVR or Keystone targets. Confirm relayed metrics or a separate read-only collector before relying on them.
+3. Refresh the immediately pre-start UNVR baseline, including swap, per-disk rates and relevant Protect logs. Verify that the application and database backup receipts remain valid at the time of the upgrade.
+4. Present the verified deployer command and its tested rollback command. Wait for fresh `UP01_DEPLOY_APPROVED` before an action that can deploy or start Keystone. If the deployment path remains absent, the gate stays closed.
 
 ## Approved invocation, conditional on validated preflight
 
