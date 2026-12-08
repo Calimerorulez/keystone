@@ -33,6 +33,14 @@ export interface SearchStatus {
   imageQueriesServed?: number
 }
 
+export interface SearchDbStatus {
+  monitored?: boolean
+  state?: "not_monitored" | "waiting" | "connected" | "unreachable" | "not_saving" | "query_failed"
+  message?: string
+  lastSessionSecondsAgo?: number | null
+  lastWriteSecondsAgo?: number | null
+}
+
 export interface WorkerStatus {
   queued?: number
   active?: number
@@ -235,6 +243,9 @@ export interface PairedCamera {
   enabledAudioTypes?: string[]
   smartDetectAudioTypes?: string[]
   framesAnalyzed?: number
+  analyzerStalled?: boolean
+  /** Longest time a frame waited to be analyzed in the last five minutes. */
+  analyzerLagMs?: number
   eventsEmitted?: number
   audioEventsEmitted?: number
   facesDetected?: number
@@ -292,6 +303,7 @@ export interface KeystoneStatus {
   acceleration?: AccelerationStatus
   control?: ControlStatus
   search?: SearchStatus
+  searchDb?: SearchDbStatus
   worker?: WorkerStatus
   vision?: VisionStatus
   embeddings?: EmbeddingsStatus

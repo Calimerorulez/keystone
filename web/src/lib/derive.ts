@@ -1,4 +1,4 @@
-import { fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
+import { fmtAge, fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AccelerationStatus,
   AiPortStatus,
@@ -184,6 +184,8 @@ const MODEL_LABELS: Record<string, string> = {
 
 /** Providers only used when selected explicitly (acceleration.provider), as shown by providerLabel. */
 const GPU_PROVIDERS = ["CUDA", "MIGraphX"]
+// A relay-fed AI Port frame that waited this long to be analyzed reached Protect noticeably late.
+const ANALYZER_LAG_WARN_MS = 5_000
 
 const COREML_UNITS: Record<string, string> = {
   CPUAndNeuralEngine: "ANE",
@@ -696,6 +698,14 @@ export function deriveServices(
 
   // Virtual AI Port X
   const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const stalledNames = paired.filter((cam) => cam?.analyzerStalled)
+    .map((cam) => resolveCameraName(str(cam.deviceId), cam.name, status.cameras))
+  const laggingNames = paired.filter((cam) => !cam?.analyzerStalled && num(cam?.analyzerLagMs) >= ANALYZER_LAG_WARN_MS)
+    .map((cam) => `${resolveCameraName(str(cam.deviceId), cam.name, status.cameras)} (${Math.round(num(cam.analyzerLagMs) / 1000)} s)`)
+  const apNotices = [
+    stalledNames.length && `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`,
+    laggingNames.length && `In the last five minutes, analysis fell behind live video on ${laggingNames.join(", ")}, so detections reached Protect late. Turn on hardware acceleration or use a smaller detector.`,
+  ].filter(Boolean)
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
@@ -727,7 +737,11 @@ export function deriveServices(
     ...(!ap.enabled
       ? { tone: "off" as const, state: "Off" }
       : ap.connected
-        ? { tone: "ok" as const, state: "Online" }
+        ? stalledNames.length
+          ? { tone: "warn" as const, state: "No analyzed frames" }
+          : laggingNames.length
+            ? { tone: "warn" as const, state: "Analysis behind" }
+            : { tone: "ok" as const, state: "Online" }
         : ap.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Ready to adopt" }),
@@ -737,6 +751,8 @@ export function deriveServices(
     rows: ap.enabled ? [{ label: "MAC", value: str(ap.mac) || "—" }] : [],
     stats: ap.enabled ? apStats : undefined,
     disabledHint: ap.enabled ? undefined : "aiport.enabled: true",
+    notice: ap.enabled && apNotices.length ? apNotices.join(" ") : undefined,
+    noticeLabel: "Camera analysis",
     error: errorText(ap.lastError),
     raw: (({ pairedCameras: _omit, ...rest }) => rest)(ap),
   }
@@ -874,7 +890,35 @@ export function deriveServices(
   const rFailed = Math.trunc(num(wrk.retroactiveFailed))
   const rImages = Math.trunc(num(wrk.retroactiveImagesIndexed))
   const rTotal = rDone + rQueued
+  const searchDb = status.searchDb
+  const dbState = searchDb?.state
+  let dbLabel = "Not checked"
+  let dbIssue: Pick<ServiceView, "tone" | "state"> | undefined
+  switch (dbState) {
+    case "waiting":
+      dbLabel = "Waiting for Protect"
+      break
+    case "connected": {
+      const age = searchDb?.lastSessionSecondsAgo
+      dbLabel = typeof age === "number" ? `Protect connected ${fmtAge(age)}` : "Protect connected"
+      break
+    }
+    case "unreachable":
+      dbLabel = "Protect can't reach database"
+      dbIssue = { tone: "error", state: dbLabel }
+      break
+    case "not_saving":
+      dbLabel = "Not saving results"
+      dbIssue = { tone: "warn", state: dbLabel }
+      break
+    case "query_failed":
+      dbLabel = "Database check failed"
+      dbIssue = { tone: "warn", state: dbLabel }
+      break
+  }
+
   const sRows: Row[] = [
+    { label: "Search database", value: dbLabel },
     { label: "Port", value: "7443", title: "Find Anything search channel (WSS)" },
     { label: "Queries", value: `${fmtInt(srch.queriesServed)} text · ${fmtInt(srch.imageQueriesServed)} image` },
   ]
@@ -888,25 +932,28 @@ export function deriveServices(
   } else if (emb.retroactiveProcessing) {
     sRows.push({ label: "Retroactive backfill", value: "Idle" })
   }
+  const channelState: Pick<ServiceView, "tone" | "state"> = srch.connected
+    ? { tone: "ok", state: "Online" }
+    : srch.lastError
+      ? { tone: "error", state: "Error" }
+      : { tone: "warn", state: "Waiting" }
+  // A search channel error outranks a database warning.
+  const dbShown = dbIssue?.tone === "error" || channelState.tone !== "error" ? dbIssue : undefined
+  const dbError = dbShown && embOn ? errorText(searchDb?.message) : undefined
   const search: ServiceView = {
     id: "search",
     title: "Find Anything",
     port: ":7443",
-    ...(!embOn
-      ? { tone: "off" as const, state: "Disabled" }
-      : srch.connected
-        ? { tone: "ok" as const, state: "Online" }
-        : srch.lastError
-          ? { tone: "error" as const, state: "Error" }
-          : { tone: "warn" as const, state: "Waiting" }),
+    ...(embOn ? dbShown ?? channelState : { tone: "off", state: "Disabled" }),
     headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
     headlineSub: embOn ? exec : undefined,
     chips: embOn ? sChips : [],
     rows: embOn ? sRows : [],
     progress: embOn ? progress : undefined,
     disabledHint: embOn ? undefined : "embeddings.enabled: true",
-    error: errorText(srch.lastError),
-    raw: { ...emb, search: srch },
+    error: dbError ?? errorText(srch.lastError),
+    errorLabel: dbError ? "Search database" : undefined,
+    raw: { ...emb, search: srch, searchDb },
   }
 
   // Face recognition

@@ -622,6 +622,47 @@ describe("services", () => {
     expect(legacyChip?.title).not.toContain("Basic Understanding")
   })
 
+  it.each([
+    ["unreachable", "error", "Protect can't reach database"],
+    ["not_saving", "warn", "Not saving results"],
+    ["query_failed", "warn", "Database check failed"],
+  ] as const)("shows search database state %s even when the search channel is online", (state, tone, label) => {
+    const input: KeystoneStatus = {
+      ...status,
+      searchDb: { monitored: true, state, message: "Check the search database." },
+    }
+    const services = deriveServices(input, [], [])
+    const search = services.find((s) => s.id === "search")
+    expect(search).toMatchObject({ tone, state: label, error: "Check the search database." })
+    expect(search?.rows).toContainEqual({ label: "Search database", value: label })
+    expect(overallHealth(services).attention.map((s) => s.id)).toEqual(["search"])
+  })
+
+  it("keeps a search channel error over a database warning", () => {
+    const search = service("search", {
+      ...status,
+      search: { ...status.search, connected: false, lastError: "Search channel failed." },
+      searchDb: { monitored: true, state: "query_failed", message: "Check the search database." },
+    })
+    expect(search).toMatchObject({ tone: "error", state: "Error", error: "Search channel failed." })
+    expect(search.errorLabel).toBeUndefined()
+    expect(search.rows).toContainEqual({ label: "Search database", value: "Database check failed" })
+  })
+
+  it.each([
+    ["connected", "Protect connected 2m ago"],
+    ["waiting", "Waiting for Protect"],
+    ["not_monitored", "Not checked"],
+    [undefined, "Not checked"],
+  ] as const)("shows search database state %s without changing the online tone", (state, label) => {
+    const search = service("search", {
+      ...status,
+      searchDb: state ? { state, lastSessionSecondsAgo: 120 } : undefined,
+    })
+    expect(search).toMatchObject({ tone: "ok", state: "Online" })
+    expect(search.rows).toContainEqual({ label: "Search database", value: label })
+  })
+
   it("rolls subsystem tones up into one headline", () => {
     const feed = mergeFeed(events, activity, status.cameras)
     expect(overallHealth(deriveServices(status, events, feed))).toMatchObject({
@@ -633,6 +674,40 @@ describe("services", () => {
     const health = overallHealth(deriveServices(broken, events, feed))
     expect(health).toMatchObject({ tone: "error", title: "Protect control is failing" })
     expect(health.attention.map((s) => s.id)).toEqual(["control"])
+  })
+
+  it("counts the AI Port once and identifies the cameras missing analyzed frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true },
+      { name: "Garage", analyzerStalled: true },
+      { name: "Porch", framesAnalyzed: 0 },
+    ] } }
+    const services = deriveServices(input, [], [])
+    expect(services.find((s) => s.id === "aiport")).toMatchObject({
+      tone: "warn", notice: "No frames analyzed for at least three minutes on Back gate, Garage.",
+    })
+    const health = overallHealth(services)
+    expect(health.attention.map((s) => s.id)).toEqual(["aiport"])
+    expect(health.detail).toBe("7 of 8 services healthy")
+  })
+
+  it("names AI Port cameras whose analysis fell behind live video", () => {
+    const lagging = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerLagMs: 9_000 },
+      { name: "Garage", analyzerLagMs: 16_400 },
+      { name: "Porch", analyzerLagMs: 4_999 },
+    ] } }
+    expect(service("aiport", lagging, [])).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (16 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector.",
+    })
+    const healthy = { ...status, aiport: { ...status.aiport, pairedCameras: [{ name: "Porch", analyzerLagMs: 5_000 }] } }
+    expect(service("aiport", healthy, [])).toMatchObject({
+      tone: "warn", state: "Analysis behind", notice: expect.stringContaining("on Porch (5 s)"),
+    })
   })
 
   it("renders an empty status without throwing", () => {

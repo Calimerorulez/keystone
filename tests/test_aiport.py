@@ -1441,6 +1441,38 @@ async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(t
     assert proc.returncode is not None
 
 
+@pytest.mark.parametrize("wait_to_cancel", [1, 2], ids=["sigterm", "sigkill"])
+async def test_terminate_process_cancels_pending_wait(wait_to_cancel):
+    waiting = asyncio.Event()
+    pending = asyncio.get_running_loop().create_future()
+    proc = Mock(spec=asyncio.subprocess.Process, returncode=None)
+
+    async def wait():
+        if proc.wait.await_count == wait_to_cancel:
+            waiting.set()
+            return await pending
+        if proc.wait.await_count == 1:
+            await asyncio.get_running_loop().create_future()  # Let SIGTERM time out.
+        proc.returncode = -9
+        return proc.returncode
+
+    proc.wait = AsyncMock(side_effect=wait)
+    timeout = 1.0 if wait_to_cancel == 1 else 0.01
+    caller = asyncio.create_task(aiport_flv.terminate_process(proc, timeout=timeout))
+
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        caller.cancel()
+        await asyncio.wait_for(caller, timeout=1)
+        assert pending.cancelled()
+        assert proc.wait.await_count == 2
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+    finally:
+        if not pending.done():
+            pending.set_result(-9)
+
+
 def test_rewrite_metadata_stream_name_handles_arbitrary_lengths():
     import struct
 
@@ -1499,6 +1531,8 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
             [
                 f"#!{sys.executable}",
                 "import sys, time",
+                "assert sys.argv[sys.argv.index('-c:v') + 1] == 'copy'",
+                "assert '-hwaccel' not in sys.argv and '-vaapi_device' not in sys.argv",
                 f"meta = {build_flv_tag(0x12, meta_body, 0, extended=False)!r}",
                 f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
                 f"aac = {build_flv_tag(0x08, aac_seq, 0, extended=False)!r}",
@@ -1558,6 +1592,7 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         stream_name="HIGH_REC_001",
         channel="video1",
         include_audio=True,
+        vaapi_transcode=aiport_flv.VaapiTranscode("/dev/dri/renderD128", False, 26),
     )
     try:
         relay.start()
@@ -1768,6 +1803,27 @@ def _analyzer_camera(tmp_path, lpr=None):
     cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots)
     svc._cameras[cam.device_id] = cam
     return svc, cam
+
+
+async def test_analyzer_status_warns_after_three_minutes_without_a_frame(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.stream_requested_at = 100.0
+    now = 279.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
+    assert not svc.status()["pairedCameras"][0]["analyzerStalled"]
+    now += 1
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+
+    cam.frames_analyzed = 1
+    cam.latest_frame_at = now
+    assert not svc.status()["pairedCameras"][0]["analyzerStalled"]
+    now += 180
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+    # An interrupted replacement can leave this flag set on an active pairing.
+    cam.stopping_pipelines = True
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+    await svc._retire_camera(cam.device_id)
+    assert svc.status()["pairedCameras"] == []
 
 
 @pytest.mark.parametrize("enabled_in_protect", [True, False])
@@ -2088,6 +2144,76 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
     assert "videotoolbox" in launch.await_args_list[0].args
     assert "-hwaccel" not in launch.await_args_list[1].args
     assert cam.hwaccel_disabled
+
+
+@pytest.mark.parametrize(
+    ("decoder", "falls_back"),
+    [
+        ("overflow", True),  # Hung decoder: never reads its input, so the relay queue fills.
+        ("live_timeout", True),  # Live video keeps arriving but the decoder never outputs a frame.
+        ("relay_restart", False),  # The upstream restarted; no fault with hardware decode.
+        ("cached_gop_timeout", False),  # Only the cached GOP arrived; the camera's video may have stalled.
+    ],
+)
+async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
+    tmp_path, monkeypatch, caplog, decoder, falls_back
+):
+    """#306: a hung VA-API decoder on the shared relay used to retry VA-API forever."""
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(aiport.sys, "platform", "linux")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _device: True)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    live_tag = aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 33, extended=False)
+
+    def cache_gop():
+        relay._avc_sequence = b"\x17\x00" + bytes(8)
+        relay._gop = [(0, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), 0))]
+
+    cache_gop()
+    hw = []
+
+    async def fake_exec(*args, **_kwargs):
+        hw.append(args[args.index("-hwaccel") + 1] if "-hwaccel" in args else None)
+        if len(hw) > 3:
+            svc._cameras.clear()
+            raise OSError("test finished")
+        assert args[args.index("-i") + 1] == "pipe:0"
+        (sub,) = relay._local_subscribers
+        assert sub.initialized  # Bootstrapped with the relay's cached GOP.
+
+        async def read(_n):
+            if decoder == "overflow":
+                while not sub.closed:
+                    relay._publish_local(9, live_tag, 33)
+            elif decoder == "live_timeout":
+                relay._publish_local(9, live_tag, 33)
+            elif decoder == "relay_restart":
+                relay._reset_local_media()
+                cache_gop()  # The restarted upstream caches a new GOP.
+                return b""
+            raise TimeoutError
+
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        stdin = SimpleNamespace(
+            write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None
+        )
+        return SimpleNamespace(
+            stdin=stdin, stdout=SimpleNamespace(read=read), stderr=stderr,
+            returncode=0 if decoder == "relay_restart" else -9, wait=AsyncMock(return_value=0),
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+
+    assert hw == ["vaapi"] * 3 + [None if falls_back else "vaapi"]
+    assert cam.hwaccel_disabled is falls_back
+    disabled = f"disabling VA-API for {cam.device_id} after it produced no frames from the camera stream"
+    assert (disabled in caplog.text) is falls_back
+    assert "interrupted ()" not in caplog.text
 
 
 @pytest.mark.parametrize("alternate_works", [True, False])
@@ -2425,6 +2551,131 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
         events = [call.args[1] for call in send.await_args_list]
         assert [event["edgeType"] for event in events[:3]] == ["enter", "leave", "enter"]
         assert events[0]["descriptors"][0]["trackerID"] == events[2]["descriptors"][0]["trackerID"]
+
+
+@pytest.mark.parametrize("last_tracked_wall_ms", [None, 100_000])
+async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
+    tmp_path, monkeypatch, last_tracked_wall_ms
+):
+    """Frames that queued during slow inference used to carry the time they were read."""
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    svc.config.aiport.snapshot_max_width = 0
+    cam.tracker.stationary_timeout_ms = 120_000
+    svc._clock_offset_ms = 250
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(aiport, "time", clock)
+    monkeypatch.setattr(aiport_flv, "time", clock)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    relay._avc_sequence = b"\x17\x00" + bytes(8)
+    # The cached GOP began two seconds before the analyzer joined at FLV time 50 s.
+    relay._gop = [
+        (ts_ms, aiport_flv.build_flv_tag(9, (b"\x17" if ts_ms == 48_000 else b"\x27") + b"\x01" + bytes(8), ts_ms))
+        for ts_ms in (48_000, 49_000, 50_000)
+    ]
+    relay.last_stream_clock_ms, relay.last_wall_clock_ms = 50_000, 100_250
+    if last_tracked_wall_ms is not None:
+        # A previous analyzer run already tracked this camera up to here.
+        cam.tracker._last_frame_clocks = (last_tracked_wall_ms, 0, None)
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    image = Image.new("RGB", (320, 180), "black")
+    image.paste("white", (32, 36, 96, 144))
+    person_frame = BytesIO()
+    image.save(person_frame, format="JPEG")
+    frames = iter([_make_jpeg((0, 0, 0)), person_frame.getvalue()])
+
+    async def next_frame(_size):
+        frame = next(frames, b"")
+        if not frame:
+            svc._cameras.clear()
+        return frame
+
+    async def detect(_frame):
+        nonlocal now
+        if now == 100.0:
+            # The relay keeps receiving video during the 20-second baseline inference. Its clock
+            # last moved with an audio tag that runs 400 ms ahead of the video.
+            now += 20
+            relay.last_stream_clock_ms, relay.last_wall_clock_ms = 70_400, 120_250
+            for ts_ms in range(50_500, 70_001, 500):
+                relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), ts_ms, extended=False), ts_ms)
+            return []
+        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
+
+    async def fake_exec(*args, **_kwargs):
+        assert args[args.index("-i") + 1] == "pipe:0"
+        stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None)
+        return SimpleNamespace(
+            stdin=stdin, stdout=SimpleNamespace(read=next_frame), stderr=None,
+            returncode=0, wait=AsyncMock(return_value=0),
+        )
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    await svc._analyze_camera_loop(cam)
+
+    fn, event = send.await_args_list[0].args
+    assert (fn, event["edgeType"]) == ("EventSmartDetect", "enter")
+    # The second 1 fps sample holds the frame from FLV time 49.5 s, read 20.5 s later.
+    if last_tracked_wall_ms is None:
+        assert (event["clockWall"], event["clockStream"]) == (99_350, 49_500)
+    else:
+        assert (event["clockWall"], event["clockStream"]) == (100_000, 50_150)
+    # Only the 20 seconds after the analyzer joined count as analysis lag.
+    svc._cameras[cam.device_id] = cam
+    assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 20_000
+    now += 300
+    assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 0
+
+
+def test_local_subscription_counts_queueing_only_after_video_reaches_it(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    relay = aiport_flv.FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="GATE", rtsp_url="rtsp://localhost/gate")
+    relay._avc_sequence = b"\x17\x00" + bytes(8)
+    relay._gop = [(ts_ms, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), ts_ms)) for ts_ms in (8_000, 9_000, 10_000)]
+    local = relay.subscribe_local()
+    # The cached GOP was already two seconds old when the decoder joined.
+    assert local.frame_timing(500, now) == (8_500, 0)
+    now += 0.5
+    relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 10_500, extended=False), 10_500)
+    now += 3
+    assert local.frame_timing(2_500, now) == (10_500, 3_000)
+    # After a 20-second gap, FFmpeg repeats frames for it only once video resumes.
+    now += 17
+    relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 30_500, extended=False), 30_500)
+    assert local.frame_timing(5_000, now) == (13_000, 0)
+    # A frame that arrived before the gap has waited all along.
+    assert local.frame_timing(2_500, now) == (10_500, 20_000)
+
+
+def test_analyzer_lag_is_the_longest_wait_in_the_last_five_minutes():
+    cam = PairedCameraState(device_id="GATE", stream_url="rtsp://localhost/gate")
+    cam.record_analyzer_lag(18_000, 0.0)
+    cam.record_analyzer_lag(12_000, 299.0)
+    cam.record_analyzer_lag(3_000, 299.5)
+    assert cam.recent_analyzer_lag_ms(299.5) == 18_000
+    assert cam.recent_analyzer_lag_ms(300.0) == 12_000
+    assert cam.recent_analyzer_lag_ms(599.0) == 3_000
+    assert cam.recent_analyzer_lag_ms(599.5) == 0
+    cam.record_analyzer_lag(20_000, 600.0)
+    assert list(cam.analyzer_lags) == [(600.0, 20_000)]
+
+
+async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, caplog):
+    _svc, cam = _analyzer_camera(tmp_path)
+    times = iter([100.0, 699.0, 700.0])
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        for _ in range(3):
+            AiPortService._warn_analyzer_overflow(cam)
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 2
+    assert warnings[0].startswith("AI Port analysis for GATE fell behind live video, so Keystone dropped")
 
 
 async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch):
@@ -2890,42 +3141,108 @@ async def test_flv_relay_reports_h264_requirement(tmp_path: Path, include_audio:
         await server.wait_closed()
 
 
-async def test_flv_relay_reencodes_h265_with_vaapi(tmp_path: Path):
-    from keystone.aiport_flv import FlvStreamRelay
-
+@pytest.mark.parametrize(
+    ("acceleration", "device_available", "expected_decode"),
+    [
+        pytest.param({}, True, "vaapi", id="default-zero-copy-bitrate"),
+        pytest.param(
+            {
+                "ffmpeg_hwaccel": "none",
+                "ffmpeg_transcode": "vaapi",
+                "ffmpeg_transcode_rc_mode": "cqp",
+                "ffmpeg_transcode_qp": 29,
+            },
+            True, "software", id="software-decode-cqp",
+        ),
+        pytest.param(
+            {"ffmpeg_hwaccel": "vaapi", "ffmpeg_transcode": "vaapi", "ffmpeg_transcode_rc_mode": "cqp"},
+            True, "vaapi", id="zero-copy-cqp",
+        ),
+        pytest.param(
+            {"ffmpeg_hwaccel": "videotoolbox", "ffmpeg_transcode": "vaapi"},
+            True, "software", id="other-decode-backend",
+        ),
+        pytest.param({"ffmpeg_hwaccel": "none"}, True, None, id="default-software-decode"),
+        pytest.param({"ffmpeg_transcode": "none"}, True, None, id="transcode-disabled"),
+        pytest.param(
+            {"ffmpeg_transcode": "vaapi", "enabled": False}, True, None, id="acceleration-disabled",
+        ),
+        pytest.param({"ffmpeg_transcode": "vaapi"}, False, None, id="vaapi-device-unavailable"),
+    ],
+)
+async def test_flv_relay_reencodes_h265_with_vaapi(
+    tmp_path: Path, monkeypatch, acceleration, device_available, expected_decode,
+):
     seen = tmp_path / "transcode_args.txt"
     fake_ffmpeg = tmp_path / "fake_h265_ffmpeg.py"
     fake_ffmpeg.write_text(
         f"#!{sys.executable}\n"
-        "import sys\n"
-        "if 'h264_vaapi' in sys.argv:\n"
-        f"    open({str(seen)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
-        "    sys.exit(1)\n"
-        "print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
+        "import json, sys\n"
+        f"with open({str(seen)!r}, 'a') as log:\n"
+        "    print(json.dumps(sys.argv[1:]), file=log)\n"
+        "if 'h264_vaapi' not in sys.argv:\n"
+        "    print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
         " file=sys.stderr)\n"
         "sys.exit(1)\n",
         encoding="utf-8",
     )
     fake_ffmpeg.chmod(0o755)
 
+    cfg = Config(state_dir=tmp_path / "state", ffmpeg_path=str(fake_ffmpeg))
+    for field, value in acceleration.items():
+        setattr(cfg.acceleration, field, value)
+    cfg.resolve_defaults()
+    device = cfg.acceleration.ffmpeg_device
+    monkeypatch.setattr(aiport, "probe_vaapi_device", lambda path: path == device and device_available)
+    service = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     server, port = await _start_discard_ingest_server()
-    relay = FlvStreamRelay(
-        ffmpeg_path=str(fake_ffmpeg),
+    cam = PairedCameraState(
         device_id="CAM_HEVC",
-        rtsp_url="rtsp://192.0.2.10/stream",
-        destination=f"tcp://127.0.0.1:{port}",
-        include_audio=False,
-        transcode_vaapi_device="/dev/dri/renderD128",
+        stream_url="rtsp://192.0.2.10/stream",
+        channels={"video1": (f"tcp://127.0.0.1:{port}", "CAM_HEVC_0")},
     )
+    relay = service._create_camera_relay(cam)
+    cam.relay = relay
     try:
         relay.start()
         async with asyncio.timeout(3):
             while not relay.avc_incompatible:
                 await asyncio.sleep(0.05)
-        args = seen.read_text()
-        assert "-hwaccel_device /dev/dri/renderD128" in args and "-tag:v 7" in args
-        assert args.index("-hwaccel") < args.index("-i ")
-        # The fake encode fails, so the relay gives up and analysis can use direct RTSP.
+        passthrough, *retries = map(json.loads, seen.read_text().splitlines())
+        assert passthrough[passthrough.index("-c:v") + 1] == "copy"
+        assert AiPortService._local_flv_relay(cam) is None
+        if expected_decode is None:
+            assert retries == []
+            assert "require H.264 (AVC)" in (relay.last_error or "")
+            return
+
+        args, = retries
+        input_index = args.index("-i")
+        assert args.count("-i") == 1
+        assert args[args.index("-c:v") + 1] == "h264_vaapi"
+        assert args[args.index("-tag:v") + 1] == "7"
+        assert args[args.index("-force_key_frames") + 1] == "source"
+        assert args[args.index("-c:a") + 1] == "aac"
+        assert "0:a:0?" in args
+        if expected_decode == "vaapi":
+            assert args[args.index("-hwaccel") + 1] == "vaapi"
+            assert args[args.index("-hwaccel_output_format") + 1] == "vaapi"
+            assert args.index("-hwaccel_device") < input_index
+            assert args[args.index("-hwaccel_device") + 1] == device
+            assert "-vf" not in args
+        else:
+            assert not {"-hwaccel", "-hwaccel_device", "-hwaccel_output_format"}.intersection(args)
+            assert args.index("-vaapi_device") < input_index < args.index("-vf")
+            assert args[args.index("-vaapi_device") + 1] == device
+            assert args[args.index("-vf") + 1] == "format=nv12,hwupload"
+        if acceleration.get("ffmpeg_transcode_rc_mode") == "cqp":
+            assert args[args.index("-rc_mode") + 1] == "CQP"
+            assert args[args.index("-qp") + 1] == str(acceleration.get("ffmpeg_transcode_qp", 26))
+            assert not {"-b:v", "-maxrate", "-bufsize"}.intersection(args)
+        else:
+            assert args[args.index("-b:v") + 1] == "8M"
+            assert args[args.index("-maxrate") + 1] == "12M"
+            assert "-rc_mode" not in args and "-qp" not in args
         assert relay.transcoding and "VA-API failed" in (relay.last_error or "")
     finally:
         await relay.stop()

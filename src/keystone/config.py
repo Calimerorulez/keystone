@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,6 +20,8 @@ from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
 from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
+
+LOG = logging.getLogger(__name__)
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -185,6 +187,9 @@ class AccelerationConfig:
     migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
     ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox"
     ffmpeg_device: str = DEFAULT_VAAPI_DEVICE
+    ffmpeg_transcode: str = "auto"
+    ffmpeg_transcode_rc_mode: str = "bitrate"
+    ffmpeg_transcode_qp: int = 26
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
     # gpu_loss_window_minutes, start on the CPU instead to avoid a restart loop.
@@ -430,8 +435,10 @@ class AiPortConfig:
     audio_alarms_cooldown_ms: int = 5000
     audio_alarms_max_event_seconds: float = 90.0
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
-    # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
+    # Initial FLV audio header wait before falling back to video-only (retried on reconnect).
     flv_audio_header_timeout: float = 15.0
+    # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
+    substream_discovery: bool = True
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -693,6 +700,10 @@ class Config:
         if not 0 <= reentry <= 60:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
+        if isinstance(self.aiport.substream_discovery, str):
+            self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
+        if not isinstance(self.aiport.substream_discovery, bool):
+            raise ValueError("aiport.substream_discovery must be a boolean")
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
@@ -851,6 +862,8 @@ class Config:
             ("coreml_compute_units", COREML_COMPUTE_UNITS),
             ("coreml_model_format", COREML_MODEL_FORMATS),
             ("migraphx_precision", MIGRAPHX_PRECISIONS),
+            ("ffmpeg_transcode", ("auto", "none", "vaapi")),
+            ("ffmpeg_transcode_rc_mode", ("bitrate", "cqp")),
         ):
             value = str(getattr(acc, field_name) or choices[0]).strip()
             normalized = next((choice for choice in choices if choice.lower() == value.lower()), None)
@@ -869,6 +882,14 @@ class Config:
             )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "").strip() or DEFAULT_VAAPI_DEVICE
+        qp_error = "acceleration.ffmpeg_transcode_qp must be an integer from 1 to 51"
+        try:
+            qp = int(str(acc.ffmpeg_transcode_qp))
+        except ValueError as exc:
+            raise ValueError(qp_error) from exc
+        if not 1 <= qp <= 51:
+            raise ValueError(qp_error)
+        acc.ffmpeg_transcode_qp = qp
         acc.restart_on_gpu_loss = (
             _as_bool(acc.restart_on_gpu_loss)
             if isinstance(acc.restart_on_gpu_loss, str)
@@ -1055,8 +1076,9 @@ def _validate_search_ollama_url(value: str) -> None:
     raise ValueError("search.translation.ollama.base_url must be an HTTP(S) URL without credentials, query, or fragment")
 
 
-def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
+def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, CameraContextConfig]:
     parsed: dict[str, CameraContextConfig] = {}
+    field_names = {item.name for item in fields(CameraContextConfig)}
     for cam_id, entry in raw.items():
         key = str(cam_id).strip()
         if not key or entry is None:
@@ -1066,6 +1088,7 @@ def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
         elif isinstance(entry, str):
             parsed[key] = CameraContextConfig(hint=entry.strip())
         elif isinstance(entry, dict):
+            unknown_keys.extend(f"cameras.{key}.{setting}" for setting in entry if setting not in field_names)
             parsed[key] = CameraContextConfig(
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
@@ -1083,22 +1106,27 @@ def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
     return parsed
 
 
-def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
+def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix: str = "") -> None:
+    field_names = {item.name for item in fields(obj)}
     for key, value in data.items():
-        if hasattr(obj, key) and value is not None:
-            current = getattr(obj, key)
-            if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
-                setattr(obj, key, _parse_cameras(value))
-            elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
-                setattr(obj, key, _parse_vehicles(value))
-            elif isinstance(current, Path):
-                setattr(obj, key, Path(value))
-            elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
-                _merge_dict(current, value)
-            elif isinstance(current, SearchConfig | SearchTranslationConfig | SearchOllamaConfig):
-                raise ValueError(f"search configuration section {key!r} must be a mapping")
-            else:
-                setattr(obj, key, value)
+        if key not in field_names:
+            unknown_keys.append(f"{prefix}{key}")
+            continue
+        if value is None:
+            continue
+        current = getattr(obj, key)
+        if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
+            setattr(obj, key, _parse_cameras(value, unknown_keys))
+        elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
+            setattr(obj, key, _parse_vehicles(value))
+        elif isinstance(current, Path):
+            setattr(obj, key, Path(value))
+        elif is_dataclass(current) and isinstance(value, dict):
+            _merge_dict(current, value, unknown_keys, f"{prefix}{key}.")
+        elif isinstance(current, SearchConfig | SearchTranslationConfig | SearchOllamaConfig):
+            raise ValueError(f"search configuration section {key!r} must be a mapping")
+        else:
+            setattr(obj, key, value)
 
 
 # Unraid template dropdowns. Unraid sends a dropdown's whole option list when its
@@ -1124,8 +1152,9 @@ def load_config(
     *,
     use_env: bool = True,
     env_messages: list[tuple[int, str]] | None = None,
+    yaml_warnings: list[str] | None = None,
 ) -> Config:
-    """Load YAML and environment values, optionally collecting sanitized startup messages."""
+    """Load config and log unknown YAML keys, or collect warnings for startup logging."""
     cfg = Config()
     raw: dict[str, Any] = {}
     path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
@@ -1139,7 +1168,14 @@ def load_config(
         vision = raw.get("vision")
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
-        _merge_dict(cfg, raw)
+        unknown_keys: list[str] = []
+        _merge_dict(cfg, raw, unknown_keys)
+        for key in unknown_keys:
+            message = f"Ignoring unknown YAML key {key!r}"
+            if yaml_warnings is None:
+                LOG.warning("%s", message)
+            else:
+                yaml_warnings.append(message)
 
     if not use_env:
         return cfg.resolve_defaults()
@@ -1213,6 +1249,7 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
@@ -1273,6 +1310,9 @@ def load_config(
         ),
         ("ACCEL_FFMPEG_HWACCEL", cfg.acceleration, "ffmpeg_hwaccel", str),
         ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
+        ("ACCEL_FFMPEG_TRANSCODE", cfg.acceleration, "ffmpeg_transcode", str),
+        ("ACCEL_FFMPEG_TRANSCODE_RC_MODE", cfg.acceleration, "ffmpeg_transcode_rc_mode", str),
+        ("ACCEL_FFMPEG_TRANSCODE_QP", cfg.acceleration, "ffmpeg_transcode_qp", int),
         ("SEARCH_LANGUAGE", cfg.search, "language", str),
         ("SEARCH_AUTO_DEFAULT_LANGUAGE", cfg.search, "auto_default_language", str),
         ("SEARCH_TRANSLATION_ENABLED", cfg.search.translation, "enabled", _search_env_bool),
@@ -1379,7 +1419,16 @@ def load_config(
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
     ]
-    sections = {id(value): key for key, value in vars(cfg).items()}
+    # Dotted paths of every nested section, so an option such as search.translation.enabled
+    # can be reported; a top-level-only map raised KeyError for those at startup.
+    sections: dict[int, str] = {}
+    pending: list[tuple[str, Any]] = [("", cfg)]
+    while pending:
+        prefix, node = pending.pop()
+        for key, value in vars(node).items():
+            if is_dataclass(value):
+                sections[id(value)] = f"{prefix}{key}"
+                pending.append((f"{prefix}{key}.", value))
     for suffix, target, attr, cast in env_map:
         name = env_var(suffix)
         raw_val = os.environ.get(name)
@@ -1391,7 +1440,9 @@ def load_config(
         if env_messages is not None and (ignored or value != old):
             section = "" if target is cfg else sections[id(target)]
             key = f"{section}.{attr}" if section else attr
-            yaml_section = raw.get(section) if section else raw
+            yaml_section: Any = raw
+            for part in section.split(".") if section else ():
+                yaml_section = yaml_section.get(part) if isinstance(yaml_section, dict) else None
             in_yaml = isinstance(yaml_section, dict) and yaml_section.get(attr) is not None
             if ignored:
                 source = "config.yaml" if in_yaml else "its default"
