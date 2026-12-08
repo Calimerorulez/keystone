@@ -20,9 +20,14 @@ Operational and development rules for working in this repository.
 
 ## Deploying to production (mandatory)
 
-Deploy only validated releases from GitHub `origin/main` after CI passes for the selected revision, including `lint-and-test` and `dashboard`. Use the deployment method already established for the host.
+Multiple workstations and agents may work on this repository concurrently. **Never push local working trees, tarballs, or `rsync` copies directly into a production host or edit `/opt/keystone` directly.**
 
-- **Locked deployer:** Where `keystone-deploy` is configured, use its serialized, fast-forward deployment from `origin/main` and its immutable releases, health checks, and rollback.
-- **Existing native installation:** Install the validated wheel when its SHA-256 and source revision have been verified against the release on `origin/main`, a verified backup is available, and restoration of the previous native installation is possible. With Keystone stopped, use the existing venv's `python -m pip install --no-index --no-deps` with that exact wheel. Preserve the venv, OpenVINO runtime, configuration, adoption, certificates, and databases. Start the existing unit, verify its health, and restore the prior native release if the upgrade fails.
+Always deploy strictly through GitHub `origin/main`:
 
-Use the host's established coordinates and rollback procedure. Keep local working trees, source tarballs, and direct file edits out of the production application installation.
+1. Merge your changes into `main` (rebasing/merging cleanly if `origin/main` moved) and wait for GitHub Actions CI (`lint-and-test` + `dashboard`) to pass.
+2. Trigger the target host's locked deployer (`keystone-deploy`), which:
+   - serializes concurrent deploys with `flock`,
+   - pulls directly from `origin/main` using a read-only deploy key,
+   - enforces monotonic fast-forward ordering (so a stale workstation can never overwrite a newer deploy),
+   - extracts into an immutable release directory, syncs dependencies when `pyproject.toml` changes (preserving `onnxruntime-openvino`), swaps the `current` symlink atomically, restarts the service, and auto-rolls back if health checks fail.
+3. For target-host SSH/container coordinates and rollback commands, consult your infrastructure guide (e.g. a sibling `homeserver/AGENTS.md` or a gitignored `AGENTS.local.md` if present).
