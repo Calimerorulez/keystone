@@ -209,6 +209,7 @@ The webhook and MQTT message carry the same JSON object:
   "source": "keystone",
   "timestamp": 1765200000000,
   "cameraId": "<Protect camera ID>",
+  "cameraName": "Front Door",
   "eventId": "<Protect event ID>",
   "description": "Alex walks up to the front door carrying a cardboard box.",
   "tags": ["person", "package"],
@@ -223,6 +224,7 @@ The webhook and MQTT message carry the same JSON object:
 | `source` | Always `keystone` |
 | `timestamp` | When Keystone sent the notification, in Unix epoch milliseconds |
 | `cameraId` | Protect's camera ID, the same key `cameras:` entries in `config.yaml` use |
+| `cameraName` | The camera's display name: its `name` in `config.yaml` if set, otherwise its name in Protect, or the camera ID if neither is known |
 | `eventId` | Protect's event ID |
 | `description` | The event description from the vision model; can be empty |
 | `tags` | The Protect tags Keystone attached to the event |

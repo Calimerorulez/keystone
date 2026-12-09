@@ -4772,6 +4772,7 @@ class WorkerService:
         )
         await self.notifier.notify(
             camera_id=camera_id,
+            camera_name=cam_name,
             event_id=event_id,
             description=vlm_result.description,
             tags=tag_names,
