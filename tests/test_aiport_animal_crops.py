@@ -417,6 +417,144 @@ async def test_clip_animal_spotter_detects_wildlife_rejects_unchanged_foliage_an
     assert verify_embedder.calls == 0
 
 
+def _clip_vec(pos: float, neg: float, *, shared_ortho: float | None = None) -> list[float]:
+    """Unit CLIP vector with exact positive (axis 0) and negative (axis 1) dot products."""
+    vec = [0.0] * CLIP_DIM
+    vec[0] = pos
+    vec[1] = neg
+    rem = max(0.0, 1.0 - pos * pos - neg * neg)
+    if shared_ortho is not None:
+        vec[2] = shared_ortho
+        vec[3] = max(0.0, rem - shared_ortho * shared_ortho) ** 0.5
+    else:
+        vec[2] = rem ** 0.5
+    return vec
+
+
+async def test_clip_animal_spotter_rejects_shadow_shifts_and_strictly_gates_missing_reference():
+    # Sun-to-shadow shift over a static rock/bush drops cos_bg below 0.92 and raises margin_gain,
+    # yet positive animal likeness decreases (gain < 0) -> must be rejected unconditionally.
+    rock_sun_ref = _clip_vec(0.23, 0.225)
+    rock_shaded = _clip_vec(0.22, 0.175, shared_ortho=0.80)
+    # Slight positive gain (+0.01) with weak margin_gain (+0.005 < 0.02) is also rejected.
+    weak_ref = _clip_vec(0.21, 0.18)
+    weak_curr = _clip_vec(0.22, 0.185, shared_ortho=0.80)
+    # Without a quiet reference, ambiguous rock/shadow scores fail the stricter threshold while
+    # an unambiguous wildlife crop still passes.
+    ambiguous_unref = _clip_vec(0.22, 0.18)
+    clear_unref = _clip_vec(0.26, 0.18)
+    # Real wildlife entering a scene improves both pos (+0.02) and margin (+0.04) over reference.
+    real_ref = _clip_vec(0.20, 0.20)
+    real_curr = _clip_vec(0.22, 0.18, shared_ortho=0.80)
+
+    embedder = _FakeClipEmbedder({
+        b"rock_sun_ref": rock_sun_ref,
+        b"rock_shaded": rock_shaded,
+        b"weak_ref": weak_ref,
+        b"weak_curr": weak_curr,
+        b"ambiguous_unref": ambiguous_unref,
+        b"clear_unref": clear_unref,
+        b"real_ref": real_ref,
+        b"real_curr": real_curr,
+    })
+    cfg = AiPortConfig(motion_crops=1, motion_crop_types=["animal"], motion_crop_clip_animals=True)
+    spotter = ClipAnimalSpotter(cfg, embedder)
+
+    assert await spotter.spot(b"rock_shaded", b"rock_sun_ref", [SQUIRREL], img_size=(1920, 1080)) == []
+    assert await spotter.spot(b"weak_curr", b"weak_ref", [SQUIRREL], img_size=(1920, 1080)) == []
+    assert await spotter.spot(b"ambiguous_unref", None, [SQUIRREL], img_size=(1920, 1080)) == []
+    assert len(await spotter.spot(b"clear_unref", None, [SQUIRREL], img_size=(1920, 1080))) == 1
+    assert len(await spotter.spot(b"real_curr", b"real_ref", [SQUIRREL], img_size=(1920, 1080))) == 1
+
+
+async def test_baseline_seeds_quiet_ref_for_windy_rtsp_camera(tmp_path, monkeypatch):
+    """Non-ONVIF RTSP cameras seed quiet_ref on baseline frame 1 so frame 2 never runs unreferenced."""
+    detector = _CropDetector([])
+    embedder = _FakeClipEmbedder({})
+    svc, cam = _service(tmp_path, detector, motion_crops=1, clip_animals=True, embedder=embedder)
+    seen_refs: list[bytes | None] = []
+
+    async def spy_spot(image, ref_image, boxes, *, img_size):
+        seen_refs.append(ref_image)
+        return []
+
+    svc.animal_spotter.spot = spy_spot  # type: ignore[method-assign]
+    still = _scene()
+    # Same pixels as `still` with a distinct JPEG COM marker so byte equality distinguishes the refresh.
+    still_later = still[:2] + b"\xff\xfe\x00\x07later" + still[2:]
+    moved = _scene((0.7, 0.4, 30))
+    # Frame 1 seeds quiet_ref=still; frame 2 jumps past quiet_ref_interval + forced_infer while a
+    # small animal blob arrives (must NOT overwrite quiet_ref with `moved`); frame 3 is a genuinely
+    # quiet forced-inference frame that refreshes quiet_ref to `still_later`; frame 4 sees the refresh.
+    frames_seq = [
+        (10.0, still),
+        (100.0, moved),
+        (200.0, still_later),
+        (201.0, moved),
+    ]
+    idx = 0
+    mono = [10.0]
+
+    async def read(_size):
+        nonlocal idx
+        if idx >= len(frames_seq):
+            svc._cameras.clear()
+            return b""
+        mono[0], frame = frames_seq[idx]
+        idx += 1
+        return frame
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr("keystone.aiport.build_analyzer_ffmpeg_args", lambda **kw: ["ffmpeg"])
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+    assert seen_refs == [still, still_later]
+
+    # C1: Even when raw motion_blobs(1) is empty on a forced-inference frame (e.g. a detected
+    # object's mask splits/exposes a compact wildlife blob inside _detect_in_motion_crops),
+    # CLIP must still compare against the prior clean quiet_ref rather than the current frame.
+    person_box = (0.10, 0.10, 0.45, 0.90)
+    person_det = _det(person_box, confidence=0.90, kind="person", from_crop=False)
+    detector2 = _CropDetector([], whole_finds=[person_det])
+    svc2, cam2 = _service(tmp_path / "c1", detector2, motion_crops=1, clip_animals=True, embedder=embedder)
+    seen_c1_refs: list[bytes | None] = []
+
+    async def spy_spot_c1(image, ref_image, boxes, *, img_size):
+        seen_c1_refs.append(ref_image)
+        return []
+
+    svc2.animal_spotter.spot = spy_spot_c1  # type: ignore[method-assign]
+    # Simulate a forced-inference frame where raw motion_blobs(1) without exclude returns [],
+    # while excluding the detected person box exposes the squirrel blob.
+    def fake_blobs(self, limit, exclude=(), **kw):
+        return [SQUIRREL] if exclude else []
+
+    monkeypatch.setattr(MotionGate, "motion_blobs", fake_blobs)
+    c1_seq = [(10.0, still), (100.0, still_later)]
+    c1_idx = 0
+    c1_mono = [10.0]
+
+    async def read_c1(_size):
+        nonlocal c1_idx
+        if c1_idx >= len(c1_seq):
+            svc2._cameras.clear()
+            return b""
+        c1_mono[0], f = c1_seq[c1_idx]
+        c1_idx += 1
+        return f
+
+    proc2 = SimpleNamespace(
+        stdout=SimpleNamespace(read=read_c1), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: c1_mono[0])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc2))
+    await asyncio.wait_for(svc2._analyze_camera_loop(cam2), timeout=2)
+    assert seen_c1_refs == [still]
+
+
 @pytest.mark.parametrize("motion_crops", [0, 1])
 async def test_small_motion_triggers_crops_without_touching_snapshot_pipe_on_idle_frames(
     tmp_path, monkeypatch, motion_crops

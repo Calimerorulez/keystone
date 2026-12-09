@@ -860,18 +860,26 @@ class SnapshotRingBuffer:
         return self._store.get(filename)
 
 
+_DETECTION_THUMB_MIN_SIDE = 256
+
+
 def crop_detection_jpeg(
     frame_bytes: bytes, box_norm: tuple[float, float, float, float]
 ) -> tuple[bytes, int, int]:
     """Square object snapshot from a frame JPEG -> (jpeg_bytes, width, height).
 
     We advertise ``squareEventThumbnail``, so Protect lays these out as squares; a tall person
-    crop would be stretched sideways. The square spans the box's long side plus 15% each way.
+    crop would be stretched sideways. The square spans the box's long side plus 15% each way,
+    with a context floor (up to 256 px, capped at a quarter of the frame's short side) so tiny
+    distant detections stay sharp and recognizable in Protect's UI.
     """
     with Image.open(BytesIO(frame_bytes)) as img:
         w, h = img.size
         x1, y1, x2, y2 = box_norm
-        return crop_square_jpeg(img, (x1 * w, y1 * h, x2 * w, y2 * h), padding=1.3, max_side=512)
+        min_side = min(_DETECTION_THUMB_MIN_SIDE, min(w, h) // 4)
+        return crop_square_jpeg(
+            img, (x1 * w, y1 * h, x2 * w, y2 * h), padding=1.3, min_side=min_side, max_side=512
+        )
 
 
 @dataclass
@@ -1264,6 +1272,15 @@ class _Track:
         self.lines_crossed.clear()
         self.loiter_hit = set(self.loitering)
 
+    def capture_best(self, frame_bytes: bytes, *, wall_ms: int, stream_ms: int) -> None:
+        """Record the track's current sighting as its best snapshot."""
+        self.best_conf = self.confidence
+        self.best_wall_ms = wall_ms
+        self.best_stream_ms = stream_ms
+        self.best_box_norm = self.box_norm
+        self.best_box_1000 = self.box_1000
+        self.best_frame_bytes = frame_bytes
+
     def reset_face(self) -> None:
         # Keep in step with _FACE_FIELDS.
         self.face = None
@@ -1621,15 +1638,16 @@ class SmartDetectTracker:
         *,
         wall_ms: int,
         stream_ms: int,
-    ) -> None:
+    ) -> set[int]:
         """Link this frame's faces to the person tracks that unambiguously contain them."""
+        updated: set[int] = set()
         persons = [
             tr
             for tid, tr in self._tracks.items()
             if tid in matched_tids and tr.object_type == "person" and not tr.stationary
         ]
         if not persons:
-            return
+            return updated
         boxes = [(wall_ms, tr.tracker_id, tr.box_1000) for tr in persons]
         by_tid = {tr.tracker_id: tr for tr in persons}
         for face in faces:
@@ -1647,9 +1665,12 @@ class SmartDetectTracker:
                 tr.face_first_ms = wall_ms
             elif face.quality_score <= tr.face.quality_score:
                 continue
+            if tr.face_best_wall_ms != wall_ms:
+                updated.add(tr.tracker_id)
             tr.face = face
             tr.face_best_wall_ms = wall_ms
             tr.face_best_stream_ms = stream_ms
+        return updated
 
     def seed_baseline(self, detections: list[Detection], *, wall_ms: int) -> None:
         """Seed pre-existing objects on startup as stationary so parked cars do not alert on restart."""
@@ -1956,7 +1977,9 @@ class SmartDetectTracker:
         if tr.appearance_wall_ms != tr.best_wall_ms:
             tr.appearance_wall_ms = tr.best_wall_ms
             rgb = _decode_rgb(tr.best_frame_bytes)
-            tr.appearance = None if rgb is None else appearance_signature(rgb, tr.best_box_norm, tr.object_type)
+            sig = None if rgb is None else appearance_signature(rgb, tr.best_box_norm, tr.object_type)
+            if sig is not None:
+                tr.appearance = sig
         return tr.appearance
 
     def _similarity(self, a: _Track, b: _Track) -> float | None:
@@ -2147,6 +2170,7 @@ class SmartDetectTracker:
             if zids or self._line_or_loiter_eligible(d):
                 filtered.append((d, zids))
         matched_tids: set[int] = set()
+        best_updated: set[int] = set()
         matches = self._associate(filtered, motion_ms)
         waiting = self._reattach(filtered, matches, frame_bytes, wall_ms, box_motion_fn)
 
@@ -2212,12 +2236,7 @@ class SmartDetectTracker:
                         tr.has_moved = False
                         tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
                         tr.anchor_box_norm = det.box_norm
-                        tr.best_conf = det.confidence
-                        tr.best_wall_ms = wall_ms
-                        tr.best_stream_ms = stream_ms
-                        tr.best_box_norm = det.box_norm
-                        tr.best_box_1000 = det.box_1000
-                        tr.best_frame_bytes = frame_bytes
+                        tr.capture_best(frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms)
                         tr.reset_geometry()
                         tr.reset_face()
                         self._observe_geometry(tr, wall_ms)
@@ -2284,12 +2303,9 @@ class SmartDetectTracker:
                     (moved and det.confidence >= tr.best_conf)
                     or det.confidence >= tr.best_conf + 0.01
                 ):
-                    tr.best_conf = det.confidence
-                    tr.best_wall_ms = wall_ms
-                    tr.best_stream_ms = stream_ms
-                    tr.best_box_norm = det.box_norm
-                    tr.best_box_1000 = det.box_1000
-                    tr.best_frame_bytes = frame_bytes
+                    if tr.best_wall_ms != wall_ms:
+                        best_updated.add(best_tid)
+                    tr.capture_best(frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms)
                 matched_tids.add(best_tid)
             else:
                 if (
@@ -2359,7 +2375,7 @@ class SmartDetectTracker:
             del self._tracks[tid]
 
         if faces:
-            self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms)
+            best_updated.update(self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms))
 
         if self._held_until_ms is not None:
             live = [tr for tr in self._live_tracks() if not tr.reentry_pending]
@@ -2390,6 +2406,14 @@ class SmartDetectTracker:
             if not tr.needs_fresh_sighting and (tr.zones or tr.lines_active or tr.loitering)
         ]
         for tr in confirmed_active:
+            if tr.tracker_id not in self._event_tracks and tr.tracker_id in matched_tids:
+                if self.reentry_ms and tr.best_wall_ms != wall_ms and tr.best_frame_bytes:
+                    # Cache a usable color signature from the earlier frame before re-anchoring
+                    # in case the confirming frame is monochrome or too small to sample.
+                    self._track_appearance(tr)
+                # Re-anchor best_wall_ms on first publish in this event so clockBestWall matches
+                # an enter/moving descriptor timestamp in Protect's smartDetectTracks.
+                tr.capture_best(frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms)
             self._event_tracks[tr.tracker_id] = tr
 
         if self._event_open and self.camera_motion is not True and not confirmed_active and self._hold_for_return(wall_ms):
@@ -2432,10 +2456,16 @@ class SmartDetectTracker:
             moving = confirmed_active
             if self.camera_motion is True:
                 moving = [tr for tr in moving if tr.tracker_id in matched_tids]
-            if urgent or (moving and wall_ms - self._last_moving_ms >= self.moving_interval_ms) or any(
-                self._published_boxes.get(tr.tracker_id, tr.box_1000) != tr.box_1000
-                or self._published_boxes.get(tr.face_tracker_id, tr.face_box_1000) != tr.face_box_1000
-                for tr in moving if tr.tracker_id in matched_tids
+            if (
+                urgent
+                or (moving and wall_ms - self._last_moving_ms >= self.moving_interval_ms)
+                or any(
+                    self._published_boxes.get(tr.tracker_id) != tr.box_1000
+                    or tr.tracker_id in best_updated
+                    or self._published_boxes.get(tr.face_tracker_id, tr.face_box_1000) != tr.face_box_1000
+                    for tr in moving
+                    if tr.tracker_id in matched_tids
+                )
             ):
                 events.append(self._build_payload("moving", moving, wall_ms=wall_ms, stream_ms=stream_ms))
 
@@ -2693,12 +2723,7 @@ class SmartDetectTracker:
             tr.loiter_hit = set(tr.loitering)
             tr.reset_face()  # a new event publishes a fresh face track
             if tr.tracker_id in matched_tids:
-                tr.best_conf = tr.confidence
-                tr.best_wall_ms = wall_ms
-                tr.best_stream_ms = stream_ms
-                tr.best_box_norm = tr.box_norm
-                tr.best_box_1000 = tr.box_1000
-                tr.best_frame_bytes = frame_bytes
+                tr.capture_best(frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms)
             else:
                 if self.camera_motion is True:
                     tr.needs_fresh_sighting = True
