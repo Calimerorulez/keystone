@@ -518,6 +518,9 @@ def _exposure_gain(previous: np.ndarray, current: np.ndarray) -> float:
 
 _MAX_BLACKOUT_FRAMES = 3
 MOTION_GRID_SHAPE = (90, 160)
+# Apply the compactness fill check only once a component's bounding box reaches this many cells,
+# so tiny distant wildlife blobs (e.g. an 8-cell L-shape) are not penalized.
+_MIN_BLOB_FILL_BBOX_CELLS = 20
 
 
 class MotionZoneMask(NamedTuple):
@@ -711,12 +714,15 @@ class MotionGate:
         fg_delta: float = 14.0,
         min_cells: int = 8,
         max_area_fraction: float = 0.15,
+        min_fill_ratio: float = 0.25,
+        max_aspect_ratio: float = 8.0,
     ) -> list[tuple[float, float, float, float]]:
         """Compact foreground-moving connected-component boxes outside ``exclude`` and inside ``mask``.
 
         Intersecting frame-to-frame motion with background foreground drops disoccluded empty wakes
-        left behind moving people/vehicles, while requiring contiguous cells rejects scattered wind
-        or sensor noise and keeps separate movers from being straddled onto dropped crop edges.
+        left behind moving people/vehicles, while requiring contiguous compact cells rejects
+        scattered wind, sensor noise, and sparse filamentous trails (such as IR spiderwebs) and
+        keeps separate movers from being straddled onto dropped crop edges.
         Zone masks are evaluated on each extracted component (center for exclude zones, center or
         bottom-center for smart zones) so boundary objects keep all their motion cells.
         """
@@ -768,8 +774,16 @@ class MotionGate:
                             stack.append((ny, nx))
             if count < min_count:
                 continue
-            area_frac = ((max_y + 1 - min_y) * (max_x + 1 - min_x)) / active.size
+            bbox_w = max_x + 1 - min_x
+            bbox_h = max_y + 1 - min_y
+            bbox_cells = bbox_w * bbox_h
+            area_frac = bbox_cells / active.size
             if area_frac > max_area_fraction:
+                continue
+            if bbox_cells >= _MIN_BLOB_FILL_BBOX_CELLS and (
+                count / bbox_cells < min_fill_ratio
+                or max(bbox_w, bbox_h) > max_aspect_ratio * min(bbox_w, bbox_h)
+            ):
                 continue
             cx = (min_x + max_x) // 2
             cy = (min_y + max_y) // 2
@@ -2190,9 +2204,17 @@ class SmartDetectTracker:
                 shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
                 waking = False
                 if tr.stationary:
-                    if iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift:
+                    clip_moving = (
+                        not det.clip_verified
+                        or exempt
+                        or box_motion_fn is None
+                        or box_motion_fn(det.box_norm)
+                    )
+                    if clip_moving and (iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift):
                         tr.wake_hits += 1
-                        waking = tr.wake_hits >= 2 or iou_anchor < 0.45 or shift_anchor >= 0.12
+                        waking = tr.wake_hits >= 2 or (
+                            not det.clip_verified and (iou_anchor < 0.45 or shift_anchor >= 0.12)
+                        )
                     else:
                         tr.wake_hits = 0
                     if waking and was_camera_motion and self._event_tracks.get(best_tid) is tr:
@@ -2257,8 +2279,11 @@ class SmartDetectTracker:
                         or box_foreground_fn(det.box_norm)
                     )
                     has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
-                    # A small object first spotted moving in a crop can pause before frame 2 confirms it.
-                    if not has_motion and not (was_from_crop and det.from_crop and has_fg):
+                    # A small object first spotted moving in a YOLOX crop can pause before frame 2
+                    # confirms it; CLIP-only blob spots do not localize shapes and must show motion.
+                    if not has_motion and not (
+                        was_from_crop and det.from_crop and not det.clip_verified and has_fg
+                    ):
                         del self._tracks[best_tid]
                         continue
                     clear_move = iou_anchor < 0.65 or shift_anchor >= self.wake_shift
