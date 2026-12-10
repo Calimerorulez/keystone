@@ -36,6 +36,7 @@ from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
+from .frame_cache import EventFrameCache
 from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
     PROTECT_VEHICLE_TYPES,
@@ -466,6 +467,7 @@ class _QueuedJob:
     timings: dict[str, float] = field(default_factory=dict, compare=False)
     caption_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
+    frame_write: asyncio.Task[None] | None = field(default=None, compare=False)
 
     def set_phase(self, phase: str | None) -> float:
         now = time.monotonic()
@@ -1491,6 +1493,7 @@ class WorkerService:
         lpr: LicensePlateRecognizer | None = None,
         detector: YoloxDetector | None = None,
         history: HistoryStore | None = None,
+        frame_cache: EventFrameCache | None = None,
         on_indexed_delivery: Callable[[float], None] | None = None,
     ) -> None:
         self.config = config
@@ -1512,6 +1515,7 @@ class WorkerService:
         self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
         self.camera_name_lookup: Callable[[str], str] | None = None
         self.history = history
+        self.frame_cache = frame_cache
         self.on_indexed_delivery = on_indexed_delivery
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
@@ -1614,6 +1618,7 @@ class WorkerService:
     def _pick_activity_thumb(
         face_result: FaceEventResult | None,
         plate_result: PlateEventResult | None,
+        fallback_jpeg: bytes | None = None,
     ) -> bytes | None:
         if face_result is not None and face_result.faces:
             matched = [f for f in face_result.faces if f.match is not None]
@@ -1629,7 +1634,7 @@ class WorkerService:
             best_plate = plate_result.best
             if best_plate is not None and best_plate.crop_jpeg:
                 return best_plate.crop_jpeg
-        return None
+        return fallback_jpeg
 
     def _camera_hint(self, camera_id: str) -> str:
         cam = self._lookup_camera_config(camera_id)
@@ -3337,6 +3342,8 @@ class WorkerService:
                 else:
                     self.live_active -= 1
                     self._queue.task_done()
+                # Finish this worker's one optional write outside the Protect callback deadline.
+                await self._await_frame_write(job)
 
     async def _fetch_bytes(self, url: str) -> bytes:
         data, headers = await self._fetch_media(url)
@@ -3922,17 +3929,52 @@ class WorkerService:
             LOG.warning("Wildlife classification unavailable: %s", _format_exc(exc))
             return None
 
+    @staticmethod
+    def _clip_frame_ts(clip: bytes, clip_start_ms: int, requested_ts: int) -> int:
+        lead_s = getattr(clip, "lead_s", 0.0)
+        if lead_s < 0:
+            return max(requested_ts, clip_start_ms + round(-lead_s * 1000))
+        return requested_ts
+
+    @staticmethod
+    async def _await_frame_write(job: _QueuedJob) -> None:
+        if job.frame_write is not None:
+            await job.frame_write
+
+    def _cache_event_frames(self, job: _QueuedJob, frames: dict[int, bytes]) -> None:
+        cache = self.frame_cache
+        if cache is None or not frames:
+            return
+        event = job.payload.get("event")
+        if job.operation == "on_demand":
+            event = job.payload.get("eventId") or event
+        event_id = str(event or "")
+        if not event_id.strip() or len(event_id) > 128:
+            return
+
+        async def write() -> None:
+            try:
+                await asyncio.to_thread(cache.put, event_id, frames)
+            except Exception:
+                LOG.debug("Unable to cache event frames", exc_info=True)
+
+        job.frame_write = asyncio.create_task(write())
+
     async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
         lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]] = []
+        cached_frames: dict[int, bytes] = {}
         try:
-            await self._run_recognize_keyframes_impl(job, lpr_claim)
+            await self._run_recognize_keyframes_impl(job, lpr_claim, cached_frames)
         finally:
             self._release_lpr_claim(lpr_claim)
+            if job.frame_write is None and self.frame_cache is not None:
+                self._cache_event_frames(job, cached_frames)
 
     async def _run_recognize_keyframes_impl(
         self,
         job: _QueuedJob,
         lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]],
+        cached_frames: dict[int, bytes],
     ) -> None:
         started = time.monotonic()
         body = job.payload
@@ -3975,7 +4017,9 @@ class WorkerService:
 
         frame_cache: dict[int, bytes] = {}
         for ts in chosen:
-            frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+            frame = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+            frame_cache[ts] = frame
+            cached_frames[self._clip_frame_ts(mp4_bytes, clip_start, ts)] = frame
         vlm_frames = [frame_cache[ts] for ts in chosen]
         vlm_offsets = [(ts - clip_start) / 1000.0 for ts in chosen]
 
@@ -3998,7 +4042,9 @@ class WorkerService:
             if not clip_start <= ts <= clip_end:
                 return extra_frames.get(ts)
             if ts not in frame_cache:
-                frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+                frame = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+                frame_cache[ts] = frame
+                cached_frames[self._clip_frame_ts(mp4_bytes, clip_start, ts)] = frame
             return frame_cache[ts]
 
         if self.config.embeddings.enabled:
@@ -4115,7 +4161,9 @@ class WorkerService:
                         region = _pad_xywh_1000(coord)
                         if _is_usable_context_region(region):
                             if ts not in frame_cache:
-                                frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000)
+                                frame = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000)
+                                frame_cache[ts] = frame
+                                cached_frames[self._clip_frame_ts(mp4_bytes, clip_start, ts)] = frame
                             [vec] = await self.embedder.embed_image_crops(frame_cache[ts], [region])
                             scene_wildlife = await self._classify_animal(vec)
                     else:
@@ -4698,6 +4746,8 @@ class WorkerService:
                 event_id, camera_id,
                 json.dumps(extra_parts["lpr"], separators=(",", ":"), ensure_ascii=False),
             )
+        if self.frame_cache is not None:
+            self._cache_event_frames(job, cached_frames | extra_frames)
         if extra_parts:
             callback = self._post_ram_callback(
                 job.res_url, ram_payload, images=snapshot_images, extra_json_parts=extra_parts
@@ -4764,11 +4814,16 @@ class WorkerService:
                                        for w in wildlife_species.values()]
         if skip_reason is not None:
             event_record["captionSkipped"] = skip_reason
+        await self._await_frame_write(job)
         self.recent_events.appendleft(event_record)
         await self.record_activity(
             {**event_record, "kind": "caption"},
             worker_event=True,
-            thumb_jpeg=self._pick_activity_thumb(face_result, plate_result),
+            thumb_jpeg=self._pick_activity_thumb(
+                face_result,
+                plate_result,
+                vlm_frames[len(vlm_frames) // 2],
+            ),
         )
         await self.notifier.notify(
             camera_id=camera_id,
@@ -4791,6 +4846,12 @@ class WorkerService:
             _log_index_metadata(job, start_ms, end_ms)
             LOG.debug("describeImage indexing event=%s cam=%s selected=[] (caption only)", event_id, camera_id)
         img_bytes = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
+        if self.frame_cache is not None:
+            try:
+                image_ms = int(body.get("keyMoment") or start_ms or time.time() * 1000)
+            except (ValueError, TypeError, OverflowError):
+                image_ms = start_ms or int(time.time() * 1000)
+            self._cache_event_frames(job, {image_ms: img_bytes})
         query_embeddings: list[tuple[str | None, list[float]]] = []
         if (
             self.config.embeddings.enabled
@@ -4981,7 +5042,11 @@ class WorkerService:
         }
         if skip_reason is not None:
             activity["captionSkipped"] = skip_reason
-        await self.record_activity(activity, thumb_jpeg=self._pick_activity_thumb(face_result, None))
+        await self._await_frame_write(job)
+        await self.record_activity(
+            activity,
+            thumb_jpeg=self._pick_activity_thumb(face_result, None, img_bytes),
+        )
         if skip_reason is None:
             LOG.info(
                 "Described image event=%s cam=%s in %.1fs: %r",
@@ -5249,12 +5314,21 @@ class WorkerService:
             offset_s = 1.0
         url = rewrite_export_to_mp4(resolved, window=window)
         data = await self._fetch_bytes(url)
+        image_ms = 0
         if data.startswith((b"\xff\xd8\xff", b"\x89PNG")):
             images = [data]
+            if isinstance(target_ts, int) or isinstance(target_ts, float) and math.isfinite(target_ts):
+                image_ms = int(target_ts)
         else:
             images = [await self._extract_frame(data, offset_s)]
+            if ev_start_ms:
+                clip_origin = window[0] if window else ev_start_ms
+                image_ms = self._clip_frame_ts(
+                    data, clip_origin, clip_origin + round(offset_s * 1000)
+                )
         if ev_start_ms == 0 and isinstance(target_ts, (int, float)):
             ev_start_ms = ev_end_ms = int(target_ts)
+        self._cache_event_frames(job, {image_ms or ev_start_ms or int(time.time() * 1000): images[0]})
         query_embeddings: list[tuple[str | None, list[float]]] = []
         if (
             self.config.embeddings.enabled
@@ -5298,6 +5372,7 @@ class WorkerService:
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
+        await self._await_frame_write(job)
         await self.record_activity(
             {
                 "kind": "caption",
@@ -5310,7 +5385,11 @@ class WorkerService:
                 "faces": face_result.to_dict() if face_result else None,
                 "elapsedMs": elapsed_ms,
             },
-            thumb_jpeg=self._pick_activity_thumb(face_result, None),
+            thumb_jpeg=self._pick_activity_thumb(
+                face_result,
+                None,
+                images[0],
+            ),
         )
         LOG.info(
             "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s (%s)",
