@@ -1155,6 +1155,57 @@ def caption_request(event, ram_type="video"):
     }
 
 
+@pytest.mark.parametrize("has_event_start", [True, False])
+async def test_video_notification_uses_event_start_and_middle_frame(worker, has_event_start):
+    worker.config.vision.max_frames = 3
+    worker.config.caption_window_ms = 6000
+    worker.config.embeddings.enabled = False
+    frames = [b"first frame", b"middle frame", b"last frame"]
+    worker._extract_frame.side_effect = frames
+    start = EXPORT_START
+    body = caption_request("evt")["payload"]
+    body.update(start=start, end=start + 15_000, keyMoments=[start + 10_000], thumbnailMeta=[])
+    body["reqUrl"] = EXPORT_URL
+    if not has_event_start:
+        del body["start"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    media_url = worker._fetch_bytes.await_args.args[0]
+    assert parse_qs(urlsplit(media_url).query)["start"] == [str(start + 7000)]
+    assert worker.vision.describe.await_args.args[0] == frames
+    worker.notifier.notify.assert_awaited_once()
+    notification = worker.notifier.notify.await_args.kwargs
+    assert notification["event_timestamp_ms"] == (start if has_event_start else None)
+    assert notification["thumbnail_jpeg"] == frames[1]
+
+
+async def test_video_caption_preserves_key_moments_when_start_missing_from_payload_and_url(worker):
+    worker.config.vision.max_frames = 1
+    worker.config.embeddings.enabled = False
+    worker._extract_frame.side_effect = [b"key-moment-frame"]
+    end_ms = EXPORT_START + 15_000
+    key_moment_ms = end_ms - 11_000
+    body = caption_request("evt-no-start")["payload"]
+    body.update(
+        end=end_ms,
+        keyMoments=[key_moment_ms],
+        thumbnailMeta=[{
+            "ts": key_moment_ms,
+            "roi": {"trackerId": 1, "coord": [200, 100, 300, 400], "objectType": "person"},
+        }],
+    )
+    body["reqUrl"] = "/proxy/protect/api/video/export"
+    del body["start"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [m["keyMomentMs"] for m in payload["keyMomentsTags"]] == [key_moment_ms]
+    worker.notifier.notify.assert_awaited_once()
+    assert worker.notifier.notify.await_args.kwargs["event_timestamp_ms"] is None
+
+
 def on_demand_request(event="manual"):
     return {
         "command": "RequestAI",
