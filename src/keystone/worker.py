@@ -43,6 +43,7 @@ from .config import PROTECT_RETRO_BUDGET_PER_PROCESSOR, Config, normalize_camera
 from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
+from .event_clips import EventClips
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .frame_cache import EventFrameCache
 from .history import MAX_THUMB_ITEMS, HistoryStore
@@ -1567,6 +1568,7 @@ class WorkerService:
         detector: YoloxDetector | None = None,
         history: HistoryStore | None = None,
         frame_cache: EventFrameCache | None = None,
+        event_clips: EventClips | None = None,
         on_indexed_delivery: Callable[[float], None] | None = None,
     ) -> None:
         self.config = config
@@ -1589,6 +1591,7 @@ class WorkerService:
         self.camera_name_lookup: Callable[[str], str] | None = None
         self.history = history
         self.frame_cache = frame_cache
+        self.event_clips = event_clips
         self.on_indexed_delivery = on_indexed_delivery
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
@@ -4085,14 +4088,36 @@ class WorkerService:
             start_ms, end_ms, self.config.caption_window_ms,
             max_frames=max_frames if sample_detections else 1,
         )
-        if urlsplit(base_media_url).path != _VIDEO_EXPORT_PATH:
+        is_export = urlsplit(base_media_url).path == _VIDEO_EXPORT_PATH
+        if not is_export:
             window = None
         clip_start, clip_end = window if window is not None else (start_ms, end_ms)
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_metadata(job, start_ms, end_ms, window)
 
+        # Keep enough time for the original export and caption if the wider request stalls.
         media_url = rewrite_export_to_mp4(base_media_url, window=window)
-        mp4_bytes = await self._fetch_bytes(media_url)
+        playback = self.event_clips if is_export else None
+        requested_start = clip_start if window else (query_start_ms or clip_start)
+        remaining = job.deadline - time.monotonic() - _EXTRA_EXPORT_HEADROOM_S
+        if playback and 0 < end_ms - start_ms <= 30_000 and query_start_ms and remaining > 0:
+            early = min(query_start_ms, start_ms - 3000)
+            early = max(start_ms - 6000, early)
+            extended = rewrite_export_to_mp4(base_media_url, (early, end_ms))
+            try:
+                async with asyncio.timeout(min(_EXTRA_EXPORT_FETCH_TIMEOUT_S, remaining)):
+                    mp4_bytes = await self._fetch_bytes(extended)
+            except (MediaFetchError, aiohttp.ClientError, TimeoutError):
+                mp4_bytes = await self._fetch_bytes(media_url)
+            else:
+                requested_start = early
+        else:
+            mp4_bytes = await self._fetch_bytes(media_url)
+        if playback and isinstance(mp4_bytes, MediaClip):
+            # The recorder lead is relative to the URL. Caption offsets use clip_start.
+            actual_start = requested_start - round(mp4_bytes.lead_s * 1000)
+            mp4_bytes.lead_s = (clip_start - actual_start) / 1000
+            playback.put(event_id, actual_start, mp4_bytes)
 
         bracket_ms = 2000 if (end_ms - start_ms) >= 15_000 else 1000
         caption_ts = select_vlm_timestamps(
