@@ -306,6 +306,7 @@ class PairedCameraState:
     audio_events_emitted: int = 0
     audio_events_by_type: dict[str, int] = field(default_factory=dict)
     last_face_scan: float = 0.0  # monotonic seconds of the last native face scan
+    last_face_scan_frame: int | None = None  # frames_analyzed at the last native face scan
     faces_detected: int = 0
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
@@ -388,7 +389,7 @@ class MotionDecoderSchedule:
         return True
 
 
-# Native Protect face scans run at most this often per camera while a person is visible.
+# Target interval per camera. Queued frames can trigger native face scans closer together.
 FACE_SCAN_INTERVAL_S = 1.5
 _SUBSTREAM_CHANNELS = ("video2", "video3")
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
@@ -3797,6 +3798,16 @@ class AiPortService:
             await cam.relay.stop()
             cam.relay = None
 
+    def _face_scan_due(self, cam: PairedCameraState, now_mono: float, interval: float) -> bool:
+        """Schedule face scans by analyzed-frame stride with a wall-clock fallback for idle gaps."""
+        if interval <= 0.0 or now_mono - cam.last_face_scan >= interval:
+            return True
+        if cam.last_face_scan_frame is None or cam.frames_analyzed <= cam.last_face_scan_frame:
+            return False
+        fps = max(float(self.config.aiport.detect_fps), 0.1)
+        stride = math.ceil(interval * fps - 1e-9)
+        return (cam.frames_analyzed - cam.last_face_scan_frame) >= stride
+
     async def _maybe_scan_faces(
         self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
     ) -> list[DetectedFace] | None:
@@ -3813,11 +3824,12 @@ class AiPortService:
         regions = person_face_regions(dets)
         if not regions:
             return None
-        if now_mono - cam.last_face_scan < FACE_SCAN_INTERVAL_S:
+        if not self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S):
             return None
         if not cam.tracker.needs_face_scan():
             return None  # every visible person already has a sharp frontal face this event
         cam.last_face_scan = now_mono
+        cam.last_face_scan_frame = cam.frames_analyzed
         try:
             faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
         except Exception as exc:
