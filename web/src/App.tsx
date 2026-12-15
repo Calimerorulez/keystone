@@ -12,7 +12,7 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
-import { animalCameras } from "@/lib/animals"
+import { animalCameras, type AnimalSummary } from "@/lib/animals"
 import type { FeedItem, ServiceId } from "@/lib/derive"
 import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
 
@@ -30,7 +30,11 @@ export default function App() {
   const historyTime = data.connection === "snapshot" ? now : data.lastUpdated ?? now
   const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live, data.refresh)
   const showAnimals = status.animalReview && !localHistory
-  const services = useMemo(() => deriveServices(status, events, feed), [status, events, feed])
+  const [animals, setAnimals] = useState<AnimalSummary | null>()
+  const services = useMemo(
+    () => deriveServices(status, events, feed, showAnimals ? animals : undefined),
+    [status, events, feed, showAnimals, animals],
+  )
   const cameras = useMemo(() => deriveCameras(status), [status])
   const health = useMemo(() => overallHealth(services), [services])
   const accel = useMemo(() => detectAcceleration(status), [status])
@@ -88,7 +92,7 @@ export default function App() {
             cameraCounts={history.cameraCounts}
             incomplete={history.incomplete}
           />
-          {showAnimals && <Animals cameras={animalCameras(status.cameras, cameras, feed)} refreshAt={data.lastUpdated} />}
+          {showAnimals && <Animals onSummary={setAnimals} cameras={animalCameras(status.cameras, cameras, feed)} refreshAt={data.lastUpdated} />}
           <Activity
             history={history}
             now={now}

@@ -105,6 +105,13 @@ class AnimalShadow:
         self._session = None
         self._load_error: str | None = None
 
+    def status(self) -> dict:
+        return {
+            "enabled": self.store.integration.enabled,
+            "running": self._inference_lock.locked(),
+            "loadError": self._load_error,
+        }
+
     @property
     def cold(self) -> bool:
         # Native session construction can stall the event loop even from a thread.

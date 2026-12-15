@@ -164,6 +164,7 @@ class KeystoneRuntime:
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
         inference = inference_health()
+        animals = self.worker.animal_reid if self.worker else None
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -200,7 +201,8 @@ class KeystoneRuntime:
             },
             "searchDb": self.search_db.status(),
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
-            "animalReview": self.worker is not None and self.worker.animal_reid is not None,
+            "animalReview": animals is not None,
+            "animalReid": animals.status() if animals else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",

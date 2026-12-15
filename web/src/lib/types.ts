@@ -301,6 +301,7 @@ export interface InferenceHealth {
 
 export interface KeystoneStatus {
   animalReview?: boolean
+  animalReid?: { enabled: boolean; running?: boolean; loadError?: string | null }
   app?: string
   version?: string
   mac?: string

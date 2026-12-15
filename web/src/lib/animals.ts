@@ -25,6 +25,7 @@ export type Detection = {
   eventId: string
   cameraId: string
   trackerID: number
+  inferenceMs?: number | null
   keyMomentMs: number
   identity: string
   bestCandidate?: string | null
@@ -60,6 +61,33 @@ export function reviewedCounts(rows: Pick<Detection, "eventId" | "review" | "ide
     const group = key === "all" ? reviewed : reviewed.filter((d) => outcome(d) === key)
     return { label, count: group.length, events: new Set(group.map((d) => d.eventId)).size }
   })
+}
+
+export function animalSummary(
+  animals: Pick<Animal, "refs">[],
+  detections: Pick<Detection, "identity" | "review" | "inferenceMs">[],
+) {
+  let total = 0, assigned = 0, confirmed = 0, elapsed = 0, timed = 0
+  for (const d of detections) {
+    if (!d.identity) continue
+    total++
+    if (d.identity !== "unknown") assigned++
+    if (outcome(d) === "correct") confirmed++
+    if (d.inferenceMs != null && Number.isFinite(d.inferenceMs)) {
+      elapsed += d.inferenceMs
+      timed++
+    }
+  }
+  return {
+    registered: animals.length,
+    photos: animals.reduce((n, a) => n + a.refs.filter((r) => r.photo).length, 0),
+    total, assigned, confirmed, averageMs: timed ? elapsed / timed : null,
+  }
+}
+
+export type AnimalSummary = ReturnType<typeof animalSummary> & {
+  integration?: { enabled: boolean; shadow: boolean; publish: boolean }
+  protectReady?: boolean
 }
 
 export type Limits = {

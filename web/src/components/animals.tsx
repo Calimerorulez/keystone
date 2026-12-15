@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Camera, Cat, Dog, ImageOff, PawPrint, Plus, RefreshCw, Trash2 } from "lucide-react"
 
 import { AnimalSettings } from "@/components/animal-settings"
@@ -7,6 +7,8 @@ import { SoftBadge } from "@/components/status"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
+  animalSummary,
+  type AnimalSummary,
   displayScore,
   type Limits,
   outcome,
@@ -21,7 +23,7 @@ import type { KeystoneStatus } from "@/lib/types"
 const select = "h-8 max-w-full rounded-lg border bg-background px-2 text-sm"
 const api = "/api/animals"
 type Change = (data: Record<string, unknown> | File, animal?: string) => Promise<boolean>
-type Integration = { enabled: boolean; shadow: boolean; publish: boolean }
+type Integration = NonNullable<AnimalSummary["integration"]>
 type Snapshot = {
   limits: Limits
   animals: Animal[]
@@ -279,7 +281,11 @@ function EventReview({ rows, animals, change }: { rows: Detection[]; animals: An
   )
 }
 
-export function Animals({ cameras, refreshAt }: { cameras: KeystoneStatus["cameras"]; refreshAt: number | null }) {
+export function Animals({ cameras, refreshAt, onSummary }: {
+  cameras: KeystoneStatus["cameras"]
+  refreshAt: number | null
+  onSummary: (summary: AnimalSummary | null) => void
+}) {
   const [snapshot, setSnapshot] = useState<Snapshot>({
     animals: [],
     detections: [],
@@ -291,7 +297,7 @@ export function Animals({ cameras, refreshAt }: { cameras: KeystoneStatus["camer
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
   const version = useRef(0)
-  async function load(data?: Record<string, unknown> | File, id?: string) {
+  const load = useCallback(async (data?: Record<string, unknown> | File, id?: string) => {
     const token = ++version.current
     try {
       const file = data instanceof File
@@ -310,20 +316,28 @@ export function Animals({ cameras, refreshAt }: { cameras: KeystoneStatus["camer
       const state: Snapshot = await response.json()
       if (version.current === token) {
         setSnapshot(state)
+        onSummary({
+          ...animalSummary(state.animals, state.detections),
+          integration: state.integration,
+          protectReady: state.protectReady,
+        })
         setAnimal((current) => (state.animals.some((a) => a.id === current) ? current : ""))
         if (data) setError("")
       }
       return true
     } catch (e) {
-      if (version.current === token) setError(e instanceof Error ? e.message : "Animal review unavailable.")
+      if (version.current === token) {
+        if (!data) onSummary(null)
+        setError(e instanceof Error ? e.message : "Animal review unavailable.")
+      }
       return false
     }
-  }
+  }, [onSummary])
   useEffect(() => {
     if (busy) return
     const first = setTimeout(() => void load(), 0)
     return () => clearTimeout(first)
-  }, [refreshAt, busy])
+  }, [refreshAt, busy, load])
   const change: Change = async (data, id) => {
     setBusy(true)
     try {
