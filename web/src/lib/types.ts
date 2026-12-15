@@ -300,6 +300,7 @@ export interface InferenceHealth {
 }
 
 export interface KeystoneStatus {
+  animalReview?: boolean
   app?: string
   version?: string
   mac?: string

@@ -314,6 +314,17 @@ class SearchConfig:
 
 
 @dataclass
+class AnimalReidConfig:
+    enabled: bool | None = None
+    review_days: int = 30
+    review_limit: int = 500
+    shadow: bool = False
+    min_similarity: float | None = None
+    min_margin: float | None = None
+    single_min_similarity: float | None = None
+
+
+@dataclass
 class FacesConfig:
     """Local face detection and recognition against a known-faces gallery."""
 
@@ -571,6 +582,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     acceleration: AccelerationConfig = field(default_factory=AccelerationConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    animal_reid: AnimalReidConfig = field(default_factory=AnimalReidConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     stt: SttConfig = field(default_factory=SttConfig)
