@@ -96,6 +96,37 @@ async def test_dashboard_roundtrip(shadow, monkeypatch):
         assert not shadow.store.gallery()
 
 
+@pytest.mark.parametrize("proxied", [False, True])
+async def test_animal_review_origin(shadow, proxied):
+    if proxied:
+        shadow.config.web.external_origin = "https://dashboard.example"
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        async def post(origin, **headers):
+            response = await client.post(
+                "/api/animals", headers={"Host": "dashboard.example", "Origin": origin, **headers},
+                json={"action": "create", "name": "Maple", "species": "cat"},
+            )
+            return response.status
+
+        review = {"X-Keystone-Review": "1"}
+        origin = "https://dashboard.example" if proxied else "http://dashboard.example"
+        assert await post(origin) == 403
+        assert await post(origin, **review) == 200
+        assert await post(origin + ":8443", **review) == 403
+        assert await post("null", **review) == 403
+        spoofed = {
+            "Forwarded": "host=other.example;proto=https",
+            "X-Forwarded-Host": "other.example",
+            "X-Forwarded-Proto": "https",
+        }
+        assert await post("https://other.example", **review, **spoofed) == 403
+        if proxied:
+            assert await post("http://dashboard.example", **review) == 403
+        else:
+            assert await post("https://dashboard.example", **review, **{"X-Forwarded-Proto": "https"}) == 403
+
+
 async def test_network_allowlist_applies_to_animals(shadow):
     app = create_status_app(dict, list, animal_shadow=shadow, allowed_clients=["192.0.2.0/24"])
     async with TestClient(TestServer(app)) as client:

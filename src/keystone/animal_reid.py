@@ -178,15 +178,17 @@ class AnimalShadow:
             return []
         unique = {}
         for row, review in selected.values():
-            identity = row.get("identity")
-            if row.get("error") or not identity or identity == "unknown" or review in ("unsure", "invalid", "foreign"):
+            if row.get("error") or review in ("unsure", "invalid", "foreign"):
                 continue
-            # A correction identifies the animal directly. Never promote a rejected runner-up.
-            if review is None:
+            identity = review
+            if identity is None:
+                identity = row.get("identity")
+                if not identity or identity == "unknown":
+                    continue
                 decision = decide(identity, row["score"], row["margin"], limits)
                 if decision["identity"] != identity:
                     continue
-            name = names.get(review or identity)
+            name = names.get(identity)
             if name and name.isprintable():
                 unique.setdefault(unicodedata.normalize("NFC", name).casefold(), name)
         return list(unique.values())

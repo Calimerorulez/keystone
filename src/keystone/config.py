@@ -21,6 +21,7 @@ from keystone_perception.config import (
     normalize_camera_id,
 )
 from keystone_perception.config import VisionConfig as PerceptionVisionConfig
+from yarl import URL
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
@@ -439,6 +440,7 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    external_origin: str = ""
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -689,7 +691,19 @@ class Config:
             )
 
     def validate_web(self) -> None:
-        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        """Validate the public dashboard origin and normalize allowed clients."""
+        origin = self.web.external_origin
+        if origin != "":
+            try:
+                url = URL(origin)
+                if (
+                    url.scheme != "https" or str(url.origin()) != origin
+                    or "*" in origin or any(c.isspace() for c in origin)
+                ):
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("web.external_origin must be an exact HTTPS origin, e.g. https://dashboard.example") from exc
+
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
@@ -1654,6 +1668,7 @@ def load_config(
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.

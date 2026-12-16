@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { bounds, displayScore, fields, parseScore, reviewedCounts, type Field, type Limits } from "@/lib/animals"
+import { animalApi, bounds, displayScore, fields, parseScore, reviewedCounts, type Field, type Limits } from "@/lib/animals"
 
 const labels = {
   min_similarity: "Minimum similarity",
@@ -109,7 +109,7 @@ export function AnimalSettings({ global, individual, id = "", single, save }: Pr
         if (await save(payload)) reset()
         else throw Error("Settings could not be saved.")
       } else {
-        const res = await fetch("/api/animals", {
+        const res = await fetch(animalApi, {
           method: "POST",
           headers: { "X-Keystone-Review": "1", "Content-Type": "application/json" },
           body: JSON.stringify(payload),

@@ -249,10 +249,10 @@ def _animal_routes(app: web.Application, shadow: AnimalShadow) -> None:
             if request.method == "POST":
                 # A non-simple request prevents cross-site form submission, including
                 # requests from another port on the same host. No CORS exceptions.
+                # TLS may end at a proxy. Never infer the public origin from forwarded headers.
+                expected = shadow.config.web.external_origin or f"{request.scheme}://{request.host}"
                 origin = request.headers.get("Origin")
-                if request.headers.get("X-Keystone-Review") != "1" or (
-                    origin and origin != f"{request.scheme}://{request.host}"
-                ):
+                if request.headers.get("X-Keystone-Review") != "1" or (origin is not None and origin != expected):
                     raise web.HTTPForbidden()
                 if "animal" in request.match_info:
                     await asyncio.to_thread(shadow.upload, request.match_info["animal"], await request.read())

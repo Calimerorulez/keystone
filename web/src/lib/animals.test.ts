@@ -1,6 +1,13 @@
 import { expect, it } from "vitest"
 
-import { animalCameras, displayScore, parseScore, outcome, reviewedCounts, type Detection } from "./animals"
+import { animalApi, animalCameras, displayScore, parseScore, outcome, reviewedCounts, type Detection } from "./animals"
+
+it.each(["/", "/api/hassio_ingress/session/"])("resolves animal requests under %s", (prefix) => {
+  const dashboard = new URL(prefix, "https://dashboard.example")
+  for (const suffix of ["", "/refs/ref", "/detections/miss", "/pet/photo"]) {
+    expect(new URL(animalApi + suffix, dashboard).pathname).toBe(prefix + "api/animals" + suffix)
+  }
+})
 
 it("distinguishes known misses, swaps, and rejection of foreign animals", () => {
   expect(outcome({ identity: "unknown", review: "one" })).toBe("missed")

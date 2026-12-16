@@ -7,6 +7,7 @@ import { SoftBadge } from "@/components/status"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
+  animalApi,
   animalSummary,
   type AnimalSummary,
   displayScore,
@@ -21,7 +22,6 @@ import { resolveCameraName } from "@/lib/derive"
 import type { KeystoneStatus } from "@/lib/types"
 
 const select = "h-8 max-w-full rounded-lg border bg-background px-2 text-sm"
-const api = "/api/animals"
 type Change = (data: Record<string, unknown> | File, animal?: string) => Promise<boolean>
 type Integration = NonNullable<AnimalSummary["integration"]>
 type Snapshot = {
@@ -145,7 +145,7 @@ function Gallery({
     <details className="min-w-0 rounded-xl border bg-card p-4">
       <summary className="flex cursor-pointer items-center gap-3">
         {cover ? (
-          <img className="size-16 rounded-lg object-cover" alt="" src={api + "/refs/" + cover.id} />
+          <img className="size-16 rounded-lg object-cover" alt="" src={animalApi + "/refs/" + cover.id} />
         ) : (
           <Icon className="size-9" />
         )}
@@ -183,10 +183,10 @@ function Gallery({
           {a.refs.map((ref, i) => (
             <div key={ref.id} className="rounded-lg border p-1">
               {ref.photo ? (
-                <a href={api + "/refs/" + ref.id} target="_blank" rel="noreferrer">
+                <a href={animalApi + "/refs/" + ref.id} target="_blank" rel="noreferrer">
                   <img
                     loading="lazy"
-                    src={api + "/refs/" + ref.id}
+                    src={animalApi + "/refs/" + ref.id}
                     alt={"Reference " + (i + 1)}
                     className="aspect-square w-full rounded-md bg-muted object-contain"
                   />
@@ -303,7 +303,7 @@ export function Animals({ cameras, refreshAt, onSummary }: {
       const file = data instanceof File
       if (file && data.size >= 1048576) throw Error("Choose a crop under 1 MiB.")
       const response = await fetch(
-        id ? api + "/" + encodeURIComponent(id) + "/photo" : api,
+        id ? animalApi + "/" + encodeURIComponent(id) + "/photo" : animalApi,
         data
           ? {
               method: "POST",
@@ -482,7 +482,7 @@ export function Animals({ cameras, refreshAt, onSummary }: {
               {rows.map((d) => {
                 const result = outcome(d)
                 const confirmed = animals.find((a) => a.id === d.review)
-                const url = api + "/detections/" + d.id
+                const url = animalApi + "/detections/" + d.id
                 return (
                   <div key={d.id} className="flex flex-wrap items-center gap-4 p-3">
                     {d.photo ? (

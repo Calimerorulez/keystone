@@ -2403,6 +2403,23 @@ async def test_animal_summary_review_scope_and_profiles(worker, animal_summary):
     assert next(d for d in s.snapshot()["detections"] if d["id"] == row["id"])["identity"] == "pet-one"
 
 
+async def test_animal_summary_corrected_unknown(worker, animal_summary):
+    store = animal_summary.store
+    await execute(worker, "recognizeKeyFrames", animal_body(4))
+    first = worker._post_ram_callback.await_args.args[1]
+    assert first["description"] == "Original text!  "
+    (miss,) = store.snapshot()["detections"]
+    assert miss["identity"] == "unknown"
+    store.change(dict(action="review", id=miss["id"], review="pet-one"))
+
+    req = on_demand_request("pets")["payload"]
+    req["payload"].update(cameraId="cam-pets", timestamp=3000, trackerID=4)
+    await execute(worker, "RequestAI", req)
+    assert worker._post_json_callback.await_args.args[1]["description"] == "Original text!  Recognized pet: Maple."
+    assert first["description"] == "Original text!  "
+    assert store.snapshot()["detections"] == [miss | {"review": "pet-one"}]
+
+
 async def test_animal_summary_permission_and_budget(worker, animal_summary):
     s = animal_summary.store
     body = animal_body(1)

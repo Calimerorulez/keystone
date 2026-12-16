@@ -1,5 +1,7 @@
 import type { KeystoneStatus } from "./types"
 
+export const animalApi = "api/animals"
+
 export function animalCameras(
   registry: KeystoneStatus["cameras"],
   paired: { id: string; name: string }[],
