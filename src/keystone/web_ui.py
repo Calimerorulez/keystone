@@ -28,6 +28,7 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from .animal_reid import AnimalShadow
+from .animal_store import ReviewPage
 from .auth import normalize_ip
 from .brand import APP_NAME
 from .event_clips import EventClips
@@ -254,6 +255,9 @@ def _animal_routes(app: web.Application, shadow: AnimalShadow) -> None:
                 origin = request.headers.get("Origin")
                 if request.headers.get("X-Keystone-Review") != "1" or (origin is not None and origin != expected):
                     raise web.HTTPForbidden()
+
+            page = ReviewPage.parse(request.query)
+            if request.method == "POST":
                 if "animal" in request.match_info:
                     await asyncio.to_thread(shadow.upload, request.match_info["animal"], await request.read())
                 else:
@@ -267,7 +271,7 @@ def _animal_routes(app: web.Application, shadow: AnimalShadow) -> None:
                         await asyncio.to_thread(store.configure, data)
                     else:
                         await asyncio.to_thread(store.change, data)
-            snapshot = await asyncio.to_thread(store.snapshot)
+            snapshot = await asyncio.to_thread(store.snapshot, page)
             snapshot["protectReady"] = shadow.protect_allowed(None)
             return web.json_response(snapshot, headers=headers)
         except (ValueError, KeyError, TypeError, sqlite3.IntegrityError, sqlite3.ProgrammingError):
